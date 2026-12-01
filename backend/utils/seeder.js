@@ -13,11 +13,24 @@ const { Booking } = require("../models/Booking");
 
 const MONGO_URI = process.env.MONGO_URI || "mongodb://localhost:27017/wheelz";
 
+// The seeder DELETES all users, vehicles and bookings first. Only run it
+// against a local database unless you really mean it.
+const isLocal = /^mongodb:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(MONGO_URI);
+if ((process.env.NODE_ENV === "production" || !isLocal) && !process.argv.includes("--yes-wipe-this-database")) {
+  console.error(
+    "❌ Refusing to seed: this would delete every user, vehicle and booking in\n   " +
+      MONGO_URI.replace(/\/\/[^@]*@/, "//***@") +
+      "\n   Run against a local database, or add --yes-wipe-this-database if you are sure.",
+  );
+  process.exit(1);
+}
+const ADMIN_PASSWORD = process.env.SEED_ADMIN_PASSWORD || require("crypto").randomBytes(9).toString("base64url");
+
 const users = [
   {
     name: "Admin User",
     email: "admin@wheelz.com",
-    password: "admin123",
+    password: ADMIN_PASSWORD,
     role: "admin",
     phone: "9999999999",
     address: { city: "Mumbai", state: "Maharashtra", country: "India" },
@@ -419,7 +432,7 @@ const seedDB = async () => {
 
   console.log("\n🎉 Seed complete!\n");
   console.log("Test accounts:");
-  console.log("  Admin  → admin@wheelz.com   / admin123");
+  console.log(`  Admin  → admin@wheelz.com   / ${ADMIN_PASSWORD}`);
   console.log("  User 1 → arjun@example.com  / user1234");
   console.log("  User 2 → priya@example.com  / user1234\n");
   process.exit(0);

@@ -2,14 +2,12 @@
  * Rate Limiter Middleware
  * File: backend/middleware/rateLimiter.js
  *
- * Install: npm install express-rate-limit
- *
- * Usage in routes:
- *   const { loginLimiter, apiLimiter, authLimiter } = require("./middleware/rateLimiter");
- *   router.post("/login", loginLimiter, validateLogin, login);
+ * apiLimiter, aiLimiter and paymentLimiter are mounted in app.js; the auth
+ * limiters are mounted once each, in routes/auth.js. Tests skip limits.
  */
 
-const rateLimit = require("express-rate-limit");
+const expressRateLimit = require("express-rate-limit");
+const rateLimit = (opts) => expressRateLimit({ skip: () => process.env.NODE_ENV === "test", ...opts });
 
 // ─── Shared message format ────────────────────────────────────────────────────
 
@@ -22,14 +20,25 @@ function limitMessage(windowMinutes, max) {
 }
 
 // ─── Global API limiter — all routes ─────────────────────────────────────────
-// 300 requests per 15 min per IP
+// 1000 writes per 15 min per IP (reads are not limited here)
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 1000,
   standardHeaders: true,
   legacyHeaders: false,
   message: limitMessage(15, 1000),
-  skip: (req) => req.method === "GET",
+  skip: (req) => req.method === "GET" || process.env.NODE_ENV === "test",
+});
+
+// ─── AI limiter — chatbot, smart search, trip planner ────────────────────────
+// These call Gemini, which is billed; 40 calls per 15 min per IP
+const aiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: limitMessage(15, 40),
+  skip: (req) => req.method === "GET" || process.env.NODE_ENV === "test",
 });
 
 // ─── Auth limiter — register, forgot password ─────────────────────────────────
@@ -103,6 +112,7 @@ const uploadLimiter = rateLimit({
 
 module.exports = {
   apiLimiter,
+  aiLimiter,
   authLimiter,
   loginLimiter,
   resetLimiter,

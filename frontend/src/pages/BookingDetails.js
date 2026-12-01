@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import { useParams, Link, useNavigate, useSearchParams } from "react-router-dom";
 import { bookingAPI } from "../services/api";
 import LoadingSpinner from "../components/common/LoadingSpinner";
 import RazorpayButton from "../components/RazorpayButton";
@@ -7,6 +7,7 @@ import { ArrowLeft, ArrowUpRight, Mail, MapPin, Phone, Store, User } from "lucid
 import { Magnetic } from "../components/motion";
 import { PageHeader, Panel, Row, StatusPill, Modal } from "../components/ui";
 import toast from "react-hot-toast";
+import { useSocketEvent } from "../hooks/useSocket";
 
 export default function BookingDetails() {
   const { id } = useParams();
@@ -14,10 +15,24 @@ export default function BookingDetails() {
   const [booking, setBooking] = useState(null);
   const [loading, setLoading] = useState(true);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [searchParams] = useSearchParams();
+  // Coming straight from the booking form (?pay=1): open checkout once loaded.
+  useEffect(() => {
+    if (searchParams.get("pay") === "1" && booking && booking.paymentStatus !== "paid" && booking.status !== "cancelled") setShowPaymentModal(true);
+  }, [booking?._id]);
 
   useEffect(() => {
     fetchBooking();
   }, [id]);
+
+  // Payment confirmed by Razorpay (even from another tab), pickup, return,
+  // cancellation: reload the booking when the server says it changed.
+  useSocketEvent("booking:updated", (b) => {
+    if (b._id === id) {
+      if (b.paymentStatus === "paid") setShowPaymentModal(false);
+      fetchBooking();
+    }
+  });
 
   const fetchBooking = async () => {
     try {

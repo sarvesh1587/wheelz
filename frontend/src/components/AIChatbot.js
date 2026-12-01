@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { chatbotAPI } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 import toast from "react-hot-toast";
-import RazorpayButton from "./RazorpayButton";
+import { useNavigate } from "react-router-dom";
 
 export default function AIChatbot() {
   const { user } = useAuth();
@@ -10,9 +10,8 @@ export default function AIChatbot() {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
-  const [paymentData, setPaymentData] = useState(null);
+  const navigate = useNavigate();
   const messagesEndRef = useRef(null);
-  const sessionId = useRef(Date.now().toString());
 
   useEffect(() => {
     if (isOpen && messages.length === 0) {
@@ -50,10 +49,7 @@ export default function AIChatbot() {
     setLoading(true);
 
     try {
-      const res = await chatbotAPI.chat({
-        message: input,
-        sessionId: sessionId.current,
-      });
+      const res = await chatbotAPI.chat({ message: input });
 
       const botMessage = {
         id: Date.now() + 1,
@@ -63,8 +59,11 @@ export default function AIChatbot() {
       };
       setMessages((prev) => [...prev, botMessage]);
 
-      if (res.data.action === "payment" && res.data.data) {
-        setPaymentData(res.data.data);
+      // Bookings go through the normal booking page (KYC, live price, payment).
+      if (res.data.action === "book" && res.data.data?.vehicleId) {
+        const { vehicleId, startDate, endDate } = res.data.data;
+        navigate(`/book/${vehicleId}?start=${encodeURIComponent(startDate)}&end=${encodeURIComponent(endDate)}`);
+        setIsOpen(false);
       }
     } catch (error) {
       console.error("Chat error:", error);
@@ -82,18 +81,7 @@ export default function AIChatbot() {
     }
   };
 
-  const handlePaymentSuccess = () => {
-    setPaymentData(null);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: Date.now(),
-        text: "Payment successful! Your booking is confirmed. You can view it in your dashboard. Thank you for choosing Wheelz!",
-        sender: "bot",
-        timestamp: new Date(),
-      },
-    ]);
-  };
+
 
   const formatTime = (date) => {
     return new Date(date).toLocaleTimeString([], {
@@ -230,15 +218,6 @@ export default function AIChatbot() {
                   />
                 </div>
               </div>
-            </div>
-          )}
-          {paymentData && (
-            <div className="flex justify-center mt-2">
-              <RazorpayButton
-                bookingId={paymentData.bookingId}
-                amount={paymentData.amount}
-                onSuccess={handlePaymentSuccess}
-              />
             </div>
           )}
           <div ref={messagesEndRef} />

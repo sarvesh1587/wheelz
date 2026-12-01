@@ -39,6 +39,8 @@ import PaymentReceipt from "../components/PaymentReceipt";
 import { useConfetti } from "../hooks/useConfetti";
 import { DashboardSkeleton } from "../components/common/Skeleton";
 import TrackingMap from "../components/TrackingMap";
+import { useSocketEvent, useRideRoom } from "../hooks/useSocket";
+import { sendRideLocation } from "../services/socket";
 import KYCStatusBanner from "../components/KYCStatusBanner";
 import TripPanel from "../components/handover/TripPanel";
 
@@ -127,6 +129,24 @@ export default function Dashboard() {
   const [shareIntervals, setShareIntervals] = useState({});
 
   useEffect(() => { fetchDashboardData(); fetchRideShareData(); }, []);
+
+  // ── Live updates over Socket.IO ──
+  // Bookings and ride-share requests refresh when the server says they changed
+  // (payment confirmed, approved, cancelled...).
+  useSocketEvent("booking:updated", () => fetchDashboardData());
+  useSocketEvent("rideRequest:updated", () => fetchRideShareData());
+  // Chat: new messages arrive without reopening the chat.
+  const addMessage = (msg) =>
+    setMessages((prev) => (prev.some((m) => String(m._id) === String(msg._id)) ? prev : [...prev, msg]));
+  useRideRoom(showChat ? chatRide?._id : null);
+  useSocketEvent("ride:message", ({ requestId, message }) => {
+    if (showChat && chatRide?._id === requestId) addMessage(message);
+  });
+  // Tracking: the driver's position is pushed as soon as it is sent.
+  useRideRoom(trackingRide?._id);
+  useSocketEvent("ride:location", (loc) => {
+    if (trackingRide && loc.requestId === trackingRide._id) setDriverCoords([loc.latitude, loc.longitude]);
+  });
   useEffect(() => { if (chatEndRef.current) chatEndRef.current.scrollIntoView({ behavior: "smooth" }); }, [messages]);
 
   const viewPassengerDetails = (request) => { setSelectedPassenger(request); setShowPassengerModal(true); };
@@ -211,10 +231,13 @@ export default function Dashboard() {
           const data = await res.json();
           const activePassengers = (data.requests || []).filter(r => r.status === "approved" && r.paymentStatus === "paid");
           for (const req of activePassengers) {
+            const fix = { requestId: req._id, latitude: pos.coords.latitude, longitude: pos.coords.longitude, speed: pos.coords.speed || 0, heading: pos.coords.heading || 0, accuracy: pos.coords.accuracy };
+            // Live over the socket; plain HTTP if the socket is down.
+            if (await sendRideLocation(fix)) continue;
             await fetch(`${API}/tracking/update`, {
               method: "POST",
               headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-              body: JSON.stringify({ requestId: req._id, latitude: pos.coords.latitude, longitude: pos.coords.longitude, speed: pos.coords.speed || 0, heading: pos.coords.heading || 0, accuracy: pos.coords.accuracy }),
+              body: JSON.stringify(fix),
             });
           }
         } catch (err) { console.log("Location update failed:", err.message); }
@@ -266,7 +289,7 @@ export default function Dashboard() {
         const data = await res.json();
         if (data.success && data.location) setDriverCoords([data.location.latitude, data.location.longitude]);
       } catch (err) {}
-    }, 10000);
+    }, 30000); // fallback only; live positions come over the socket
     setTrackingInterval(interval);
   };
 
@@ -275,7 +298,7 @@ export default function Dashboard() {
   const sendMessage = async () => {
     if (!newMessage.trim() || !chatRide) return;
     setSendingMessage(true);
-    try { const res = await rideShareAPI.sendMessage(chatRide._id, { text: newMessage }); setMessages(prev => [...prev, res.data.message]); setNewMessage(""); }
+    try { const res = await rideShareAPI.sendMessage(chatRide._id, { text: newMessage }); addMessage(res.data.message); setNewMessage(""); }
     catch (error) { toast.error("Failed to send message"); }
     finally { setSendingMessage(false); }
   };
@@ -301,11 +324,19 @@ export default function Dashboard() {
     finally { setSubmittingReport(false); }
   };
 
+  // Shows what the refund will be before cancelling (policy is on the server).
   const cancelBooking = async (bookingId) => {
-    if (window.confirm("Cancel this booking?")) {
-      try { await bookingAPI.cancel(bookingId); toast.success("Booking cancelled"); fetchDashboardData(); }
-      catch (error) { toast.error("Failed to cancel booking"); }
-    }
+    let question = "Cancel this booking?";
+    try {
+      const { data } = await bookingAPI.cancelQuote(bookingId);
+      if (data.paid)
+        question = data.refundPercent === 100
+          ? `Cancel this booking? You'll get a full refund of ₹${data.refundAmount.toLocaleString("en-IN")}.`
+          : `Cancel this booking? It's less than ${data.fullRefundHours} hours to pickup, so ₹${data.refundAmount.toLocaleString("en-IN")} (${data.refundPercent}%) will be refunded.`;
+    } catch (error) { /* fall back to the plain question */ }
+    if (!window.confirm(question)) return;
+    try { const res = await bookingAPI.cancel(bookingId); toast.success(res.data?.message || "Booking cancelled", { duration: 6000 }); fetchDashboardData(); }
+    catch (error) { toast.error(error.response?.data?.message || "Failed to cancel booking"); }
   };
 
   const viewBookingDetails = (booking) => { setSelectedBooking(booking); setShowBookingModal(true); };

@@ -9,7 +9,6 @@ const { protect, adminOnly } = require("../middleware/auth");
 const {
   createPromoCode,
   validatePromoCode,
-  applyPromoCode,
   getAllPromoCodes,
   deletePromoCode,
   generateReferralCode,
@@ -27,7 +26,6 @@ router.delete("/admin/:id", protect, adminOnly, deletePromoCode);
 
 // ─── User Routes ─────────────────────────────────────────────────────────────
 router.post("/validate", protect, validatePromoCode);
-router.post("/apply", protect, applyPromoCode);
 router.post("/referral/generate", protect, generateReferralCode);
 router.post("/referral/apply", protect, applyReferralCode);
 router.get("/referral/stats", protect, getReferralStats);

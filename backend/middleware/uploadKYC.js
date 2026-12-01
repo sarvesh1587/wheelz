@@ -18,6 +18,9 @@ const storage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
     folder: "wheelz-kyc",
+    // Private: an ID card must never be reachable by a plain URL. Admins get
+    // a short-lived signed link (see documentUrl in kycController).
+    type: "authenticated",
     allowed_formats: ["jpg", "jpeg", "png", "pdf"],
     transformation: [{ width: 800, height: 600, crop: "limit" }],
     public_id: (req, file) => {

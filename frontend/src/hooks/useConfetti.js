@@ -1,7 +1,6 @@
 /**
  * useConfetti — Custom hook for celebration confetti
  * File: frontend/src/hooks/useConfetti.js
- * Install: npm install canvas-confetti
  */
 
 import { useCallback, useRef, useEffect } from "react";

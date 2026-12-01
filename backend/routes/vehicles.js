@@ -8,7 +8,7 @@ const {
   deleteVehicle,
   checkAvailability,
   getCategoryStats,
-  getVendorVehicles, // ✅ Make sure this is imported
+  getVendorVehicles,
   getVehicleImage,
 } = require("../controllers/vehicleController");
 const { protect, authorize, optionalAuth } = require("../middleware/auth");
@@ -20,7 +20,7 @@ router.get("/:id", optionalAuth, getVehicle);
 router.get("/:id/availability", checkAvailability);
 router.get("/:id/images/:index", getVehicleImage);
 
-// ✅ ADD THIS ROUTE
+// A vendor's own vehicles (must stay above "/:id" routes that take params).
 router.get(
   "/vendor/my-vehicles",
   protect,
@@ -28,10 +28,10 @@ router.get(
   getVendorVehicles,
 );
 
-// Allow both admin AND vendor to create vehicles
+// Admins, and vendors an admin has approved (checked in the controller).
 router.post("/", protect, authorize("admin", "vendor"), createVehicle);
 
-// Allow vendors to update their own vehicles
+// Vendors only their own vehicles (checked in the controller).
 router.put("/:id", protect, authorize("admin", "vendor"), updateVehicle);
 
 // Admin only - delete vehicle

@@ -2,9 +2,11 @@ const { Booking } = require("../models/Booking");
 const Vehicle = require("../models/Vehicle");
 const User = require("../models/User");
 const notify = require("../services/notify");
-const { ensurePickupCode } = require("./handoverController");
-const { settle } = require("../utils/earnings");
-const { rentalRange, findConflict } = require("../utils/availability");
+const { rentalRange, findConflict, withVehicleLock } = require("../utils/availability");
+const { markBookingPaid } = require("../services/bookingPayments");
+const socket = require("../socket");
+const { quotePromo } = require("../services/promos");
+const { cancelBooking: cancelBookingWithRefund, refundFor, FULL_REFUND_HOURS } = require("../services/cancellations");
 
 const calcDays = (start, end) =>
   Math.max(
@@ -20,6 +22,20 @@ const calcExtrasCost = (extras = {}) => {
   return cost;
 };
 
+// Fraud signals (Booking.checkFraud): many bookings in a day, repeat
+// cancellers and so on. Flagged bookings show up for admins; the customer
+// isn't blocked. Runs after the response so it never slows booking down.
+function flagIfSuspicious(booking) {
+  booking
+    .checkFraud()
+    .then(async (flags) => {
+      if (!flags.length) return;
+      await Booking.updateOne({ _id: booking._id }, { isFlagged: true, fraudFlags: flags });
+      socket.emitToAdmins("booking:flagged", { _id: String(booking._id), bookingRef: booking.bookingRef, reason: flags.join("; ") });
+    })
+    .catch((err) => console.error("❌ Fraud check failed:", err.message));
+}
+
 exports.createBooking = async (req, res) => {
   try {
     const {
@@ -30,6 +46,7 @@ exports.createBooking = async (req, res) => {
       extras,
       rentalType = "daily",
       hours,
+      promoCode,
     } = req.body;
     if (!vehicleId || !startDate || !pickupLocation)
       return res
@@ -62,14 +79,6 @@ exports.createBooking = async (req, res) => {
     if (start < new Date(Date.now() - 24 * 3600 * 1000))
       return res.status(400).json({ success: false, message: "Pickup date is in the past" });
 
-    const clash = await findConflict(vehicle._id, start, end);
-    if (clash)
-      return res.status(409).json({
-        success: false,
-        code: "NOT_AVAILABLE",
-        message: "This vehicle is already booked for some of these dates. Please pick other dates.",
-      });
-
     const pricePerDay = vehicle.calculateDynamicPrice();
     const hourlyRate = Math.ceil(pricePerDay / 4);
     let totalDays, basePrice, extrasTotal, finalAmount;
@@ -83,59 +92,70 @@ exports.createBooking = async (req, res) => {
       basePrice = pricePerDay * totalDays;
       extrasTotal = calcExtrasCost(extras) * totalDays;
     }
-    finalAmount = basePrice + extrasTotal;
+    const totalAmount = basePrice + extrasTotal;
 
-    const booking = await Booking.create({
-      user: req.user._id,
-      vehicle: vehicleId,
-      startDate: start,
-      endDate: end,
-      pickupLocation,
-      totalDays,
-      pricePerDay,
-      totalAmount: finalAmount,
-      finalAmount,
-      extras: extras || {},
-      rentalType,
-      hours: rentalType === "hourly" ? parseInt(hours) : undefined,
-      paymentStatus: "pending",
-      status: "pending",
-      customerDetails: {
-        name: req.user.name,
-        phone: req.user.phone,
-        email: req.user.email,
-      },
-      vendorDetails: vehicle.vendor
-        ? {
-            name: vehicle.vendor.name,
-            phone: vehicle.vendor.phone,
-            email: vehicle.vendor.email,
-          }
-        : {},
-    });
+    // The promo is checked and applied here, so the amount Razorpay charges
+    // is the discounted one. (It used to change only the price on screen.)
+    let discount = 0;
+    let appliedPromo = null;
+    if (promoCode) {
+      const { promo, discountAmount } = await quotePromo({ code: promoCode, userId: req.user._id, amount: totalAmount });
+      discount = discountAmount;
+      appliedPromo = promo.code;
+    }
+    finalAmount = totalAmount - discount;
 
-    // Two requests for the same dates can both pass the check above; the one
-    // created first keeps the slot and the other is removed.
-    const earlier = await findConflict(vehicle._id, start, end, {
-      excludeId: booking._id,
-      createdBefore: booking.createdAt,
+    // Check-then-insert runs under a per-vehicle lock, so two people asking
+    // for the same dates at the same moment can't both get them.
+    const booking = await withVehicleLock(vehicle._id, async () => {
+      if (await findConflict(vehicle._id, start, end)) return null;
+      return Booking.create({
+        user: req.user._id,
+        vehicle: vehicleId,
+        startDate: start,
+        endDate: end,
+        pickupLocation,
+        totalDays,
+        pricePerDay,
+        totalAmount,
+        discount,
+        promoCode: appliedPromo,
+        finalAmount,
+        extras: extras || {},
+        rentalType,
+        hours: rentalType === "hourly" ? parseInt(hours) : undefined,
+        paymentStatus: "pending",
+        status: "pending",
+        customerDetails: {
+          name: req.user.name,
+          phone: req.user.phone,
+          email: req.user.email,
+        },
+        vendorDetails: vehicle.vendor
+          ? {
+              name: vehicle.vendor.name,
+              phone: vehicle.vendor.phone,
+              email: vehicle.vendor.email,
+            }
+          : {},
+      });
     });
-    if (earlier) {
-      await Booking.deleteOne({ _id: booking._id });
+    if (!booking)
       return res.status(409).json({
         success: false,
         code: "NOT_AVAILABLE",
-        message: "Someone just booked this vehicle for these dates. Please pick other dates.",
+        message: "This vehicle is already booked for some of these dates. Please pick other dates.",
       });
-    }
 
     notify.bookingCreated(booking);
+    socket.bookingChanged(booking, "created", vehicle.vendor?._id);
+    flagIfSuspicious(booking);
 
     res
       .status(201)
       .json({ success: true, booking, message: "Booking created!" });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    res.status(err.statusCode || 500).json({ success: false, code: err.code, message: err.message });
   }
 };
 
@@ -166,21 +186,34 @@ exports.getBooking = async (req, res) => {
   res.json({ success: true, booking });
 };
 
+// Customer (or admin) cancels; a paid booking is refunded per the policy in
+// services/cancellations.js. GET ?preview=1 style quote is /:id/cancel-quote.
 exports.cancelBooking = async (req, res) => {
-  const booking = await Booking.findById(req.params.id);
+  const booking = await Booking.findById(req.params.id).select("user status");
   if (!booking)
     return res.status(404).json({ success: false, message: "Not found" });
-  if (!booking.user.equals(req.user._id) && req.user.role !== "admin")
+  const isAdmin = req.user.role === "admin";
+  if (!booking.user.equals(req.user._id) && !isAdmin)
     return res.status(403).json({ success: false, message: "Not your booking" });
-  if (booking.status === "cancelled")
-    return res.json({ success: true, message: "Booking already cancelled" });
-  if (["active", "completed"].includes(booking.status))
-    return res.status(400).json({ success: false, message: `A ${booking.status === "active" ? "started" : "finished"} ride can't be cancelled` });
-  booking.status = "cancelled";
-  booking.cancelledAt = new Date();
-  await booking.save();
-  notify.bookingCancelled(booking);
-  res.json({ success: true, message: "Booking cancelled" });
+  const result = await cancelBookingWithRefund(booking._id, { by: req.user._id, byAdmin: isAdmin && !booking.user.equals(req.user._id), reason: req.body?.reason });
+  if (result.alreadyCancelled) return res.json({ success: true, message: "Booking already cancelled" });
+  const r = result.refund;
+  const message =
+    r?.status === "requested" ? `Booking cancelled. ₹${r.amount} will be refunded to your original payment method in 5-7 working days.`
+    : r?.status === "manual" ? `Booking cancelled. Our team will refund ₹${r.amount} to you.`
+    : "Booking cancelled";
+  res.json({ success: true, message, booking: result.booking, refund: r });
+};
+
+// What cancelling now would refund, for the confirm dialog.
+exports.cancelQuote = async (req, res) => {
+  const booking = await Booking.findById(req.params.id).select("user status paymentStatus finalAmount startDate");
+  if (!booking) return res.status(404).json({ success: false, message: "Not found" });
+  const isAdmin = req.user.role === "admin";
+  if (!booking.user.equals(req.user._id) && !isAdmin)
+    return res.status(403).json({ success: false, message: "Not your booking" });
+  const { amount, percent } = refundFor(booking, { byAdmin: isAdmin && !booking.user.equals(req.user._id) });
+  res.json({ success: true, refundAmount: amount, refundPercent: percent, paid: booking.paymentStatus === "paid", fullRefundHours: FULL_REFUND_HOURS });
 };
 
 // Admin only: mark a booking paid outside Razorpay (cash at pickup and so on).
@@ -190,14 +223,11 @@ exports.processPayment = async (req, res) => {
     return res.status(404).json({ success: false, message: "Not found" });
   if (booking.paymentStatus === "paid")
     return res.json({ success: true, message: "Already paid", booking });
-  booking.paymentStatus = "paid";
-  booking.status = "confirmed";
-  booking.paidAt = new Date();
-  await booking.save();
-  await settle(booking).catch((err) => console.error("❌ Earnings split failed:", err.message));
-  await ensurePickupCode(booking).catch((err) => console.error("❌ Pickup code failed:", err.message));
-  notify.paymentSucceeded(booking, { method: req.body?.method || "Marked paid by admin" });
-  res.json({ success: true, message: "Payment processed", booking });
+  const result = await markBookingPaid(booking._id, {
+    method: req.body?.method || "Marked paid by admin",
+    source: "admin",
+  });
+  res.json({ success: true, message: "Payment processed", booking: result.booking });
 };
 
 exports.getMyStats = async (req, res) => {

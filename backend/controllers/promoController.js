@@ -11,6 +11,7 @@ const {
 } = require("../models/PromoCode");
 const User = require("../models/User");
 const crypto = require("crypto");
+const { quotePromo } = require("../services/promos");
 
 // ─── GENERATE REFERRAL CODE ──────────────────────────────────────────────────
 exports.generateReferralCode = async (req, res) => {
@@ -86,25 +87,26 @@ exports.applyReferralCode = async (req, res) => {
       ipAddress: req.ip,
     });
 
-    // Create welcome promo codes for both
-    const welcomeCode = `WELCOME${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
-
-    await PromoCode.create({
-      code: welcomeCode,
-      description: "Welcome bonus - Referral",
-      discountType: "fixed",
-      discountValue: 100,
-      maxUses: 1,
-      maxUsesPerUser: 1,
-      validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
-      forSpecificUsers: [referrer._id, req.user._id],
-      promoType: "welcome",
-    });
+    // One ₹100-off code each (a single shared code with maxUses 1 meant only
+    // whoever used it first got the bonus).
+    const makeCode = (userId) =>
+      PromoCode.create({
+        code: `WELCOME${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
+        description: "Welcome bonus - Referral",
+        discountType: "fixed",
+        discountValue: 100,
+        maxUses: 1,
+        maxUsesPerUser: 1,
+        validUntil: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
+        forSpecificUsers: [userId],
+        promoType: "welcome",
+      });
+    const [, mine] = await Promise.all([makeCode(referrer._id), makeCode(req.user._id)]);
 
     res.json({
       success: true,
-      message: "Referral applied! ₹100 welcome bonus credited to both.",
-      welcomeCode,
+      message: "Referral applied! You and your friend each get ₹100 off your next booking.",
+      welcomeCode: mine.code,
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -156,148 +158,26 @@ exports.createPromoCode = async (req, res) => {
 };
 
 // ─── VALIDATE PROMO CODE ─────────────────────────────────────────────────────
+// Preview only: shows the discount on the booking page. The discount is
+// applied for real in createBooking and counted once the booking is paid.
 exports.validatePromoCode = async (req, res) => {
-  try {
-    const { code, amount } = req.body;
-
-    if (!code || !amount) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Code and amount required" });
-    }
-
-    const promo = await PromoCode.findOne({
-      code: code.toUpperCase(),
-      isActive: true,
-      validFrom: { $lte: new Date() },
-      validUntil: { $gte: new Date() },
-    });
-
-    if (!promo) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Invalid or expired promo code" });
-    }
-
-    // Check usage limits
-    if (promo.maxUses && promo.usedCount >= promo.maxUses) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Promo code exhausted" });
-    }
-
-    // Check per-user limit
-    const userUsage = await PromoUsage.countDocuments({
-      user: req.user._id,
-      promoCode: promo._id,
-    });
-    if (userUsage >= promo.maxUsesPerUser) {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          message: "You've already used this promo code",
-        });
-    }
-
-    // Check minimum order
-    if (amount < promo.minOrderAmount) {
-      return res.status(400).json({
-        success: false,
-        message: `Minimum order amount ₹${promo.minOrderAmount} required`,
-      });
-    }
-
-    // Check new user only
-    if (promo.forNewUsersOnly) {
-      const userBookings = await require("../models/Booking").countDocuments({
-        user: req.user._id,
-      });
-      if (userBookings > 0) {
-        return res
-          .status(400)
-          .json({ success: false, message: "This code is for new users only" });
-      }
-    }
-
-    // Calculate discount
-    let discountAmount = 0;
-    if (promo.discountType === "percentage") {
-      discountAmount = Math.round((amount * promo.discountValue) / 100);
-      if (promo.maxDiscount) {
-        discountAmount = Math.min(discountAmount, promo.maxDiscount);
-      }
-    } else {
-      discountAmount = promo.discountValue;
-    }
-
-    // Don't exceed original amount
-    discountAmount = Math.min(discountAmount, amount);
-
-    res.json({
-      success: true,
-      promo: {
-        code: promo.code,
-        description: promo.description,
-        discountType: promo.discountType,
-        discountValue: promo.discountValue,
-        discountAmount,
-        finalAmount: amount - discountAmount,
-      },
-      message: `🎉 You save ₹${discountAmount}!`,
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-};
-
-// ─── APPLY PROMO CODE ────────────────────────────────────────────────────────
-exports.applyPromoCode = async (req, res) => {
-  try {
-    const { code, bookingId, amount } = req.body;
-    const promo = await PromoCode.findOne({
-      code: code.toUpperCase(),
-      isActive: true,
-    });
-
-    if (!promo) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Invalid promo code" });
-    }
-
-    // Calculate discount (same as validate)
-    let discountAmount = 0;
-    if (promo.discountType === "percentage") {
-      discountAmount = Math.round((amount * promo.discountValue) / 100);
-      if (promo.maxDiscount)
-        discountAmount = Math.min(discountAmount, promo.maxDiscount);
-    } else {
-      discountAmount = promo.discountValue;
-    }
-    discountAmount = Math.min(discountAmount, amount);
-
-    // Record usage
-    await PromoUsage.create({
-      user: req.user._id,
-      promoCode: promo._id,
-      booking: bookingId,
+  const { code, amount } = req.body;
+  const value = Number(amount);
+  if (!code || !(value > 0))
+    return res.status(400).json({ success: false, message: "Code and amount required" });
+  const { promo, discountAmount } = await quotePromo({ code, userId: req.user._id, amount: value });
+  res.json({
+    success: true,
+    promo: {
+      code: promo.code,
+      description: promo.description,
+      discountType: promo.discountType,
+      discountValue: promo.discountValue,
       discountAmount,
-    });
-
-    // Update count
-    promo.usedCount += 1;
-    await promo.save();
-
-    res.json({
-      success: true,
-      discountAmount,
-      finalAmount: amount - discountAmount,
-      message: `Promo applied! You saved ₹${discountAmount}`,
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
+      finalAmount: value - discountAmount,
+    },
+    message: `🎉 You save ₹${discountAmount}!`,
+  });
 };
 
 // ─── GET ALL PROMOS (Admin) ──────────────────────────────────────────────────

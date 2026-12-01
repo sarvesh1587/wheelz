@@ -1,5 +1,6 @@
 import React, { createContext, useState, useContext, useEffect } from "react";
 import { authAPI } from "../services/api";
+import { refreshSocketAuth } from "../services/socket";
 
 const AuthContext = createContext();
 
@@ -49,27 +50,31 @@ export const AuthProvider = ({ children }) => {
     localStorage.setItem("wheelz_token", token);
     localStorage.setItem("wheelz_user", JSON.stringify(userData));
     setUser(userData);
+    refreshSocketAuth();
   };
 
   const logout = () => {
     localStorage.removeItem("wheelz_token");
     localStorage.removeItem("wheelz_user");
     setUser(null);
+    refreshSocketAuth();
   };
 
   const isAdmin = user?.role === "admin";
   const isVendor = user?.role === "vendor";
 
-  const isInWishlist = (vehicleId) => {
-    return user?.wishlist?.includes(vehicleId) || false;
-  };
+  // The wishlist can hold ids (after a toggle) or whole vehicles (from /auth/me,
+  // which populates it); compare by id either way.
+  const wishlistIds = (user?.wishlist || []).map((w) => String(w?._id || w));
+
+  const isInWishlist = (vehicleId) => wishlistIds.includes(String(vehicleId));
 
   const toggleWishlist = (vehicleId) => {
     if (!user) return;
-
-    const updatedWishlist = user.wishlist?.includes(vehicleId)
-      ? user.wishlist.filter((id) => id !== vehicleId)
-      : [...(user.wishlist || []), vehicleId];
+    const id = String(vehicleId);
+    const updatedWishlist = wishlistIds.includes(id)
+      ? wishlistIds.filter((w) => w !== id)
+      : [...wishlistIds, id];
 
     const updatedUser = { ...user, wishlist: updatedWishlist };
     setUser(updatedUser);

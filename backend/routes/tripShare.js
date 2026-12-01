@@ -46,7 +46,7 @@ router.post("/request", protect, requestSeat);
 // ── Request-specific routes (MUST be before /:tripId and /:id) ──────────────
 router.put("/request/:requestId/respond", protect, respondToRequest);
 router.put("/request/:requestId/cancel", protect, cancelRequest);
-router.post("/request/:requestId/pay", protect, createPaymentOrder); // ← THIS IS YOUR 404
+router.post("/request/:requestId/pay", protect, createPaymentOrder);
 router.post("/request/:requestId/verify", protect, verifyPayment);
 router.post("/request/:requestId/message", protect, sendMessage);
 router.get("/request/:requestId/messages", protect, getMessages);

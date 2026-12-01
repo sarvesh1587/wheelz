@@ -23,12 +23,11 @@ export default function VehicleCard({ vehicle, compact = false, index = 0 }) {
       toast.error("Log in to save vehicles");
       return;
     }
+    const wasSaved = isInWishlist(vehicle._id);
     try {
       await wishlistAPI.toggle(vehicle._id);
       toggleWishlist(vehicle._id);
-      toast.success(
-        isInWishlist(vehicle._id) ? "Removed from wishlist" : "Saved to wishlist",
-      );
+      toast.success(wasSaved ? "Removed from wishlist" : "Saved to wishlist");
     } catch {
       toast.error("Failed to update wishlist");
     }

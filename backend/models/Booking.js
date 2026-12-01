@@ -1,5 +1,5 @@
 /**
- * Booking Model + Review Model
+ * Booking Model
  * Tracks rental bookings with payment and fraud signals
  */
 
@@ -52,9 +52,7 @@ const BookingSchema = new mongoose.Schema(
       email: String,
       address: String,
     },
-    pickupLocation: { type: String, required: true },
     pickupTime: Date,
-    dropoffLocation: String,
 
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
@@ -65,6 +63,7 @@ const BookingSchema = new mongoose.Schema(
     pricePerDay: { type: Number, required: true },
     totalAmount: { type: Number, required: true },
     discount: { type: Number, default: 0 },
+    promoCode: { type: String, default: null }, // applied on the server, see services/promos.js
     finalAmount: { type: Number, required: true },
 
     status: {
@@ -74,6 +73,15 @@ const BookingSchema = new mongoose.Schema(
     },
     cancellationReason: String,
     cancelledAt: Date,
+    // Set when a paid booking is cancelled (services/cancellations.js).
+    refund: {
+      status: { type: String, enum: ["processing", "requested", "processed", "failed", "manual", "none"] },
+      id: String, // Razorpay refund id
+      amount: Number,
+      percent: Number,
+      requestedAt: Date,
+      processedAt: Date,
+    },
 
     paymentStatus: {
       type: String,
@@ -85,7 +93,6 @@ const BookingSchema = new mongoose.Schema(
       enum: ["card", "upi", "mock"],
       default: "mock",
     },
-    stripePaymentIntentId: String,
     razorpayOrderId: String,
     razorpayPaymentId: String,
     rentalType: { type: String, enum: ["daily", "hourly"], default: "daily" },
@@ -121,6 +128,9 @@ const BookingSchema = new mongoose.Schema(
   },
   { timestamps: true, toJSON: { virtuals: true } },
 );
+
+// Availability checks look bookings up by vehicle and date range.
+BookingSchema.index({ vehicle: 1, startDate: 1, endDate: 1 });
 
 BookingSchema.pre("save", function (next) {
   if (!this.bookingRef) {
@@ -174,53 +184,7 @@ BookingSchema.methods.checkFraud = async function () {
 
 const Booking = mongoose.model("Booking", BookingSchema);
 
-// Review Schema
-const ReviewSchema = new mongoose.Schema(
-  {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    vehicle: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Vehicle",
-      required: true,
-    },
-    booking: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Booking",
-      required: true,
-    },
-    rating: { type: Number, required: true, min: 1, max: 5 },
-    title: { type: String, maxlength: 100 },
-    comment: { type: String, maxlength: 1000 },
-    images: [String],
-    helpful: { type: Number, default: 0 },
-    isVerified: { type: Boolean, default: true },
-  },
-  { timestamps: true },
-);
-
-ReviewSchema.index({ vehicle: 1 });
-ReviewSchema.index({ user: 1 });
-
-ReviewSchema.post("save", async function () {
-  const Vehicle = require("./Vehicle");
-  const stats = await mongoose.model("Review").aggregate([
-    { $match: { vehicle: this.vehicle } },
-    {
-      $group: {
-        _id: "$vehicle",
-        avgRating: { $avg: "$rating" },
-        count: { $sum: 1 },
-      },
-    },
-  ]);
-  if (stats.length > 0) {
-    await Vehicle.findByIdAndUpdate(this.vehicle, {
-      averageRating: Math.round(stats[0].avgRating * 10) / 10,
-      totalReviews: stats[0].count,
-    });
-  }
-});
-
-const Review = mongoose.model("Review", ReviewSchema);
+// Re-exported for older imports; the model lives in models/Review.js.
+const Review = require("./Review");
 
 module.exports = { Booking, Review };

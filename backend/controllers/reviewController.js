@@ -47,18 +47,20 @@ exports.createReview = async (req, res) => {
       });
     }
 
-    // Check if user has a paid/completed booking for this vehicle
-    const hasPaidBooking = await Booking.findOne({
+    // Reviews are for rides that happened: a paid booking that is completed,
+    // or whose return date has passed. (It used to allow only "confirmed",
+    // i.e. before the ride, and refuse once the ride was completed.)
+    const hasFinishedRide = await Booking.findOne({
       user: userId,
       vehicle: vehicleId,
       paymentStatus: "paid",
-      status: "confirmed",
+      $or: [{ status: "completed" }, { status: { $in: ["confirmed", "active"] }, endDate: { $lte: new Date() } }],
     });
 
-    if (!hasPaidBooking) {
+    if (!hasFinishedRide) {
       return res.status(403).json({
         success: false,
-        message: "You can only review vehicles you have booked and paid for",
+        message: "You can review a vehicle after your ride with it is over",
       });
     }
 
@@ -79,7 +81,7 @@ exports.createReview = async (req, res) => {
     const review = await Review.create({
       user: userId,
       vehicle: vehicleId,
-      booking: hasPaidBooking._id,
+      booking: hasFinishedRide._id,
       rating: Number(rating),
       title: title || "",
       comment: comment.trim(),

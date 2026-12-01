@@ -7,13 +7,9 @@ const { TripShare, TripRequest } = require("../models/TripShare");
 const { Booking } = require("../models/Booking");
 const User = require("../models/User");
 const Vehicle = require("../models/Vehicle");
-const Razorpay = require("razorpay");
 const crypto = require("crypto");
-
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+const { emitToUser, emitToRide } = require("../socket");
+const { getRazorpay } = require("../services/razorpay");
 
 // ─── Helper: City distance map ────────────────────────────────────────────────
 const CITY_DISTANCES = {
@@ -231,7 +227,7 @@ exports.searchTrips = async (req, res) => {
     if (womenOnly === "true") query.womenOnly = true;
 
     const trips = await TripShare.find(query)
-      .populate("driver", "name avatar phone email")
+      .populate("driver", "name avatar")
       .sort({ departureDate: 1 })
       .limit(50);
 
@@ -260,7 +256,18 @@ exports.getTrip = async (req, res) => {
       status: "approved",
     }).populate("passenger", "name avatar");
 
-    res.json({ success: true, trip, approvedPassengers: requests });
+    // The driver's phone and email are for the driver and their approved
+    // passengers only, not for anyone who opens the link.
+    const uid = req.user ? String(req.user._id) : null;
+    const isDriver = uid && String(trip.driver?._id || trip.driver) === uid;
+    const isRider = uid && requests.some((r) => String(r.passenger?._id || r.passenger) === uid);
+    const out = trip.toObject();
+    if (!isDriver && !isRider && out.driver) {
+      delete out.driver.phone;
+      delete out.driver.email;
+    }
+
+    res.json({ success: true, trip: out, approvedPassengers: requests });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -505,6 +512,13 @@ exports.respondToRequest = async (req, res) => {
       request.status = "rejected";
     }
     await request.save();
+    emitToUser(request.passenger?._id || request.passenger, "rideRequest:updated", {
+      _id: String(request._id),
+      trip: String(trip._id),
+      status: request.status,
+      paymentStatus: request.paymentStatus,
+      totalAmount: request.totalAmount,
+    });
     res.json({
       success: true,
       request,
@@ -609,7 +623,7 @@ exports.createPaymentOrder = async (req, res) => {
       },
     };
 
-    const order = await razorpay.orders.create(options);
+    const order = await getRazorpay().orders.create(options);
     request.razorpayOrderId = order.id;
     await request.save();
 
@@ -629,10 +643,38 @@ exports.createPaymentOrder = async (req, res) => {
 };
 
 // ─── VERIFY PAYMENT ───────────────────────────────────────────────────────────
+
+// Marks a seat request paid and takes its seats off the trip. Called by the
+// browser's verify call and by the Razorpay webhook, so it only acts once.
+async function markRideRequestPaid(requestId, { orderId, paymentId } = {}) {
+  const request = await TripRequest.findOneAndUpdate(
+    { _id: requestId, paymentStatus: { $ne: "paid" } },
+    { paymentStatus: "paid", razorpayPaymentId: paymentId, paidAt: new Date(), ...(orderId && { razorpayOrderId: orderId }) },
+    { new: true },
+  );
+  if (!request) return { request: await TripRequest.findById(requestId), firstTime: false };
+
+  // Take the seats in one atomic step so two payments can't oversell a trip.
+  const trip = await TripShare.findOneAndUpdate(
+    { _id: request.trip, availableSeats: { $gte: request.seatsRequested } },
+    { $inc: { availableSeats: -request.seatsRequested } },
+    { new: true },
+  );
+  if (trip && trip.availableSeats <= 0) await TripShare.updateOne({ _id: trip._id }, { status: "full" });
+  if (!trip) console.error(`⚠️ Ride request ${requestId} paid but its trip has no seats left; needs a refund`);
+
+  const full = await TripShare.findById(request.trip).select("driver").lean();
+  const update = { _id: String(request._id), trip: String(request.trip), paymentStatus: "paid", status: request.status };
+  emitToUser(request.passenger, "rideRequest:updated", update);
+  if (full) emitToUser(full.driver, "rideRequest:updated", update);
+  emitToRide(request._id, "rideRequest:updated", update);
+  return { request, firstTime: true, seatsTaken: Boolean(trip) };
+}
+exports.markRideRequestPaid = markRideRequestPaid;
+
 exports.verifyPayment = async (req, res) => {
   try {
-    const { requestId, razorpayOrderId, razorpayPaymentId, razorpaySignature } =
-      req.body;
+    const { requestId, razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
 
     const body = razorpayOrderId + "|" + razorpayPaymentId;
     const expectedSignature = crypto
@@ -641,35 +683,22 @@ exports.verifyPayment = async (req, res) => {
       .digest("hex");
 
     if (expectedSignature !== razorpaySignature) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Invalid signature" });
+      return res.status(400).json({ success: false, message: "Invalid signature" });
     }
 
-    const request = await TripRequest.findByIdAndUpdate(
-      requestId,
-      { paymentStatus: "paid", razorpayPaymentId, paidAt: new Date() },
-      { new: true },
-    )
+    const existing = await TripRequest.findById(requestId).select("passenger razorpayOrderId");
+    if (!existing) return res.status(404).json({ success: false, message: "Request not found" });
+    if (String(existing.passenger) !== String(req.user._id))
+      return res.status(403).json({ success: false, message: "Not authorized" });
+    // The signature only proves Razorpay saw *some* payment; it must be for
+    // the order created for this seat, or one ₹1 payment could be replayed.
+    if (!existing.razorpayOrderId || existing.razorpayOrderId !== razorpayOrderId)
+      return res.status(400).json({ success: false, message: "Order does not match this request" });
+
+    await markRideRequestPaid(requestId, { orderId: razorpayOrderId, paymentId: razorpayPaymentId });
+    const request = await TripRequest.findById(requestId)
       .populate("trip")
       .populate("passenger", "name email phone");
-
-    if (!request) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Request not found" });
-    }
-
-    // Deduct seats after successful payment
-    const trip = await TripShare.findById(request.trip._id);
-    if (trip) {
-      trip.availableSeats -= request.seatsRequested;
-      if (trip.availableSeats <= 0) {
-        trip.availableSeats = 0;
-        trip.status = "full";
-      }
-      await trip.save();
-    }
 
     res.json({
       success: true,
@@ -693,11 +722,18 @@ exports.sendMessage = async (req, res) => {
         .json({ success: false, message: "Message cannot be empty" });
     }
 
-    const request = await TripRequest.findById(req.params.requestId);
+    const request = await TripRequest.findById(req.params.requestId).populate("trip", "driver");
     if (!request) {
       return res
         .status(404)
         .json({ success: false, message: "Request not found" });
+    }
+
+    // Only this seat's driver and passenger can talk on it.
+    const uid = req.user._id.toString();
+    const driverId = request.trip?.driver?.toString();
+    if (uid !== driverId && uid !== request.passenger.toString()) {
+      return res.status(403).json({ success: false, message: "Not authorized" });
     }
 
     if (!request.messages) request.messages = [];
@@ -712,6 +748,16 @@ exports.sendMessage = async (req, res) => {
     await request.save();
 
     const msg = request.messages[request.messages.length - 1];
+    const live = {
+      _id: String(msg._id),
+      text: msg.text,
+      timestamp: msg.timestamp,
+      read: false,
+      sender: { _id: uid, name: req.user.name, avatar: req.user.avatar },
+    };
+    emitToRide(request._id, "ride:message", { requestId: String(request._id), message: live });
+    // The other side may not have the chat open; their dashboard still hears it.
+    emitToUser(uid === driverId ? request.passenger : driverId, "ride:message", { requestId: String(request._id), message: live });
     res.json({ success: true, message: msg });
   } catch (err) {
     console.error("Send message error:", err);
