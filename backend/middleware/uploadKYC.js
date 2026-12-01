@@ -4,7 +4,7 @@ const cloudinary = require("cloudinary").v2;
 
 // Credentials come from the environment, never from source control.
 const { CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET } = process.env;
-if (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET) {
+if (process.env.NODE_ENV !== "test" && (!CLOUDINARY_CLOUD_NAME || !CLOUDINARY_API_KEY || !CLOUDINARY_API_SECRET)) {
   console.warn("⚠️ Cloudinary: CLOUDINARY_* env vars not set, KYC uploads will fail");
 }
 cloudinary.config({
@@ -18,6 +18,9 @@ const storage = new CloudinaryStorage({
   cloudinary: cloudinary,
   params: {
     folder: "wheelz-kyc",
+    // Private: an ID card must never be reachable by a plain URL. Admins get
+    // a short-lived signed link (see documentUrl in kycController).
+    type: "authenticated",
     allowed_formats: ["jpg", "jpeg", "png", "pdf"],
     transformation: [{ width: 800, height: 600, crop: "limit" }],
     public_id: (req, file) => {

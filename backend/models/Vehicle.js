@@ -123,6 +123,9 @@ VehicleSchema.methods.isAvailableForDates = function (startDate, endDate) {
   });
 };
 
+// Dynamic pricing: popular vehicles cost a little more. totalBookings and
+// popularityScore go up each time a booking is paid (services/bookingPayments.js).
+// Up to +50% (cap 2x kept for admin-set multipliers).
 VehicleSchema.methods.calculateDynamicPrice = function () {
   let multiplier = 1.0;
 
@@ -131,15 +134,6 @@ VehicleSchema.methods.calculateDynamicPrice = function () {
 
   if (this.popularityScore > 80) multiplier += 0.2;
   else if (this.popularityScore > 60) multiplier += 0.1;
-
-  const bookedInNext30Days = this.bookedDates.filter((d) => {
-    const daysFromNow =
-      (new Date(d.startDate) - new Date()) / (1000 * 60 * 60 * 24);
-    return daysFromNow >= 0 && daysFromNow <= 30;
-  }).length;
-
-  if (bookedInNext30Days > 20) multiplier += 0.25;
-  else if (bookedInNext30Days > 10) multiplier += 0.1;
 
   this.priceMultiplier = Math.min(multiplier, 2.0);
   this.currentPrice = Math.round(this.basePrice * this.priceMultiplier);

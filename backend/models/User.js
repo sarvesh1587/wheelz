@@ -15,43 +15,24 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
 
-// ─── Encrypt/Decrypt helpers for PII fields ──────────────────────────────────
-const ENCRYPTION_KEY =
-  process.env.ENCRYPTION_KEY || "wheelz_encrypt_key_change_in_prod";
-const ALGORITHM = "aes-256-cbc";
-
-function encrypt(text) {
-  if (!text) return text;
-  try {
-    const key = crypto.scryptSync(ENCRYPTION_KEY, "wheelz_salt", 32);
-    const iv = crypto.randomBytes(16);
-    const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
-    const encrypted = Buffer.concat([
-      cipher.update(text, "utf8"),
-      cipher.final(),
-    ]);
-    return `${iv.toString("hex")}:${encrypted.toString("hex")}`;
-  } catch {
-    return text;
-  }
-}
-
-function decrypt(text) {
-  if (!text || !text.includes(":")) return text;
-  try {
-    const [ivHex, encHex] = text.split(":");
-    const key = crypto.scryptSync(ENCRYPTION_KEY, "wheelz_salt", 32);
-    const iv = Buffer.from(ivHex, "hex");
-    const encrypted = Buffer.from(encHex, "hex");
-    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-    return Buffer.concat([
-      decipher.update(encrypted),
-      decipher.final(),
-    ]).toString("utf8");
-  } catch {
-    return text;
-  }
-}
+// ID numbers and bank details are encrypted at rest (see utils/piiCrypto.js).
+const { encrypt, decrypt, mask } = require("../utils/piiCrypto");
+const { jwtSecret } = require("../config/env");
+const PII_PATHS = [
+  "individualDetails.aadharNumber",
+  "individualDetails.panNumber",
+  "businessDetails.panNumber",
+  "bankDetails.accountNumber",
+  "vendorDetails.panNumber",
+  "vendorDetails.bankAccountNumber",
+];
+const getPath = (obj, path) => path.split(".").reduce((o, k) => (o ? o[k] : undefined), obj);
+const setPath = (obj, path, value) => {
+  const keys = path.split(".");
+  const last = keys.pop();
+  const parent = keys.reduce((o, k) => (o ? o[k] : undefined), obj);
+  if (parent && parent[last] !== undefined) parent[last] = value;
+};
 
 const UserSchema = new mongoose.Schema(
   {
@@ -215,13 +196,30 @@ const UserSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
-    toJSON: { virtuals: true },
+    toJSON: {
+      virtuals: true,
+      // Whatever route sends a user, ID numbers go out masked and the
+      // security bookkeeping never goes out at all.
+      transform(doc, ret) {
+        for (const path of PII_PATHS) {
+          const value = getPath(ret, path);
+          if (value) setPath(ret, path, mask(decrypt(value)) || "On file");
+        }
+        delete ret.password;
+        delete ret.passwordResetToken;
+        delete ret.passwordResetExpires;
+        delete ret.passwordResetAttempts;
+        delete ret.failedLoginAttempts;
+        delete ret.lockoutCount;
+        delete ret.lastLoginIp;
+        return ret;
+      },
+    },
     toObject: { virtuals: true },
   },
 );
 
 UserSchema.index({ location: "2dsphere" });
-UserSchema.index({ email: 1 });
 UserSchema.index({ lockedUntil: 1 });
 
 // ─── Hash password on save ────────────────────────────────────────────────────
@@ -234,38 +232,9 @@ UserSchema.pre("save", async function (next) {
 
 // ─── Encrypt PII fields on save ───────────────────────────────────────────────
 UserSchema.pre("save", function (next) {
-  // Only encrypt if modified and not already encrypted (check for ':' pattern)
-  if (
-    this.isModified("individualDetails.aadharNumber") &&
-    this.individualDetails?.aadharNumber &&
-    !this.individualDetails.aadharNumber.includes(":")
-  ) {
-    this.individualDetails.aadharNumber = encrypt(
-      this.individualDetails.aadharNumber,
-    );
-  }
-  if (
-    this.isModified("individualDetails.panNumber") &&
-    this.individualDetails?.panNumber &&
-    !this.individualDetails.panNumber.includes(":")
-  ) {
-    this.individualDetails.panNumber = encrypt(
-      this.individualDetails.panNumber,
-    );
-  }
-  if (
-    this.isModified("businessDetails.panNumber") &&
-    this.businessDetails?.panNumber &&
-    !this.businessDetails.panNumber.includes(":")
-  ) {
-    this.businessDetails.panNumber = encrypt(this.businessDetails.panNumber);
-  }
-  if (
-    this.isModified("bankDetails.accountNumber") &&
-    this.bankDetails?.accountNumber &&
-    !this.bankDetails.accountNumber.includes(":")
-  ) {
-    this.bankDetails.accountNumber = encrypt(this.bankDetails.accountNumber);
+  for (const path of PII_PATHS) {
+    const value = this.get(path);
+    if (value && this.isModified(path)) this.set(path, encrypt(value));
   }
   next();
 });
@@ -279,7 +248,7 @@ UserSchema.methods.matchPassword = async function (enteredPassword) {
 UserSchema.methods.getSignedJwtToken = function () {
   return jwt.sign(
     { id: this._id, role: this.role },
-    process.env.JWT_SECRET || "wheelz_super_secret_change_in_production",
+    jwtSecret(),
     { expiresIn: process.env.JWT_EXPIRE || "30d" },
   );
 };
@@ -321,7 +290,7 @@ UserSchema.methods.resetLoginAttempts = async function () {
   await this.save({ validateBeforeSave: false });
 };
 
-// ─── Decrypt PII helper ───────────────────────────────────────────────────────
+// ─── Decrypt PII helper (admin payouts only) ─────────────────────────────────
 UserSchema.methods.getDecryptedPII = function () {
   return {
     aadharNumber: decrypt(this.individualDetails?.aadharNumber),
@@ -334,8 +303,7 @@ UserSchema.methods.getDecryptedPII = function () {
 
 // ─── Virtual: last 4 of account number ───────────────────────────────────────
 UserSchema.virtual("maskedAccountNumber").get(function () {
-  const dec = decrypt(this.bankDetails?.accountNumber || "");
-  return dec ? `****${dec.slice(-4)}` : null;
+  return mask(decrypt(this.bankDetails?.accountNumber || ""));
 });
 
 UserSchema.virtual("bookings", {

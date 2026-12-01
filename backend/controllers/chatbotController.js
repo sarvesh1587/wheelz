@@ -1,10 +1,40 @@
 const Vehicle = require("../models/Vehicle");
-const { Booking } = require("../models/Booking"); // ✅ CORRECT - Booking is a named export
+const { Booking } = require("../models/Booking");
 const User = require("../models/User");
 const { findConflict } = require("../utils/availability");
+const gemini = require("../services/gemini");
 
-// Conversation context storage
-const conversationContext = new Map();
+// Conversation state, one per signed-in user (not per client-sent id, which
+// let the map grow without bound). Idle conversations are dropped after 30
+// minutes, and the map is capped so memory stays flat.
+const CONTEXT_TTL_MS = 30 * 60 * 1000;
+const MAX_CONTEXTS = 2000;
+const contexts = new Map();
+const conversationContext = {
+  get(key) {
+    const entry = contexts.get(key);
+    if (!entry || Date.now() - entry.at > CONTEXT_TTL_MS) {
+      contexts.delete(key);
+      return undefined;
+    }
+    return entry.context;
+  },
+  set(key, context) {
+    contexts.delete(key);
+    contexts.set(key, { context, at: Date.now() });
+    while (contexts.size > MAX_CONTEXTS) contexts.delete(contexts.keys().next().value);
+  },
+};
+
+// Free-form questions ("what documents do I need?") go to Gemini when it is
+// configured; the menu flow below handles search and booking.
+async function aiAnswer(message) {
+  return gemini.generateText(
+    `You are Zara, the assistant of Wheelz, a car and bike rental platform in India (renters book from vendors; KYC with driving licence and Aadhaar is required before booking; payment by Razorpay/UPI; free cancellation 24+ hours before pickup, 50% refund after that).
+Answer in under 80 words, in the user's language (English or Hinglish). If they want to find or book a vehicle, tell them to type what they need, e.g. "car in Pune under 2000".
+User: ${String(message).slice(0, 800)}`,
+  );
+}
 
 // Helper: Get available vehicles
 async function getAvailableVehicles(filters = {}) {
@@ -102,7 +132,7 @@ function extractRequirements(message) {
 // Main chat handler
 exports.chat = async (req, res) => {
   try {
-    const { message, sessionId } = req.body;
+    const { message } = req.body;
     const userId = req.user.id;
 
     if (!message) {
@@ -112,7 +142,7 @@ exports.chat = async (req, res) => {
     }
 
     // Get or create conversation context
-    let context = conversationContext.get(sessionId || userId) || {
+    let context = conversationContext.get(userId) || {
       step: "greeting",
       filters: {},
       selectedVehicle: null,
@@ -186,6 +216,12 @@ exports.chat = async (req, res) => {
     ) {
       // User gave a direct query, extract requirements
       const requirements = extractRequirements(message);
+      const looksLikeSearch = requirements.category || requirements.city || requirements.budget || requirements.fuelType;
+      const answer = !looksLikeSearch && (await aiAnswer(message));
+      if (answer) {
+        conversationContext.set(userId, { ...context, step: "main_menu" });
+        return res.json({ success: true, reply: `${answer}\n\nType 'search' to find a vehicle or 'my bookings' to see yours.` });
+      }
 
       context.filters = {
         category: requirements.category,
@@ -300,43 +336,26 @@ exports.chat = async (req, res) => {
         const clash = await findConflict(context.selectedVehicle._id, startDate, endDate);
         if (clash) {
           context.step = "asking_days";
-          conversationContext.set(sessionId || userId, context);
+          conversationContext.set(userId, context);
           return res.json({
             success: true,
             reply: "Sorry, this vehicle is already booked for some of those days. Try fewer days, or type 'search' to pick another vehicle.",
           });
         }
 
-        const booking = await Booking.create({
-          user: userId,
-          vehicle: context.selectedVehicle._id,
-          startDate,
-          endDate,
-          pickupLocation: context.selectedVehicle.city,
-          totalDays: context.bookingData.days,
-          pricePerDay:
-            context.selectedVehicle.currentPrice ||
-            context.selectedVehicle.basePrice,
-          totalAmount: context.bookingData.totalAmount, // ✅ Required
-          finalAmount: context.bookingData.totalAmount, // ✅ Required - both needed
-          extras: context.bookingData.extras || {},
-          status: "pending",
-          paymentStatus: "pending",
-        });
-
-        context.booking = booking;
-
-        reply = `✅ **Booking Created!**\n\n`;
-        reply += `📝 Booking ID: ${booking._id}\n`;
-        reply += `💰 Amount: ₹${context.bookingData.totalAmount}\n\n`;
-        reply += `Click the button below to complete payment.`;
-
-        action = "payment";
+        // The booking itself is made on the normal booking page, which checks
+        // KYC, availability and the live price, and takes payment. (The chat
+        // used to create bookings on its own and skipped those checks.)
+        reply = `Great! Opening the booking page for **${context.selectedVehicle.name}** with your dates filled in. Check the price there and pay to confirm.`;
+        action = "book";
         data = {
-          bookingId: booking._id,
-          amount: context.bookingData.totalAmount,
+          vehicleId: context.selectedVehicle._id,
+          startDate: startDate.toISOString(),
+          endDate: endDate.toISOString(),
         };
-        context.step = "payment";
+        context.step = "main_menu";
+        context.selectedVehicle = null;
+        context.bookingData = {};
       } else if (userMessage === "no") {
         reply = "No problem! Type 'search' to find other vehicles.";
         context.step = "main_menu";
@@ -347,12 +366,13 @@ exports.chat = async (req, res) => {
       }
     } else {
       reply =
+        (await aiAnswer(message)) ||
         "Type 'search' to find vehicles, 'my bookings' to see bookings, or 'help' for assistance.";
       context.step = "main_menu";
     }
 
     // Save context
-    conversationContext.set(sessionId || userId, context);
+    conversationContext.set(userId, context);
 
     res.json({
       success: true,

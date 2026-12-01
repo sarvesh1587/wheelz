@@ -4,6 +4,21 @@
  */
 
 const Vehicle = require("../models/Vehicle");
+const User = require("../models/User");
+
+// Fields a vendor may set on their own vehicle. Everything else (owner,
+// approval, ratings, booking counters) is controlled by the server or admins.
+const VENDOR_FIELDS = [
+  "name", "brand", "model", "year", "category", "subCategory", "fuelType", "transmission",
+  "seatingCapacity", "basePrice", "locationName", "city", "location", "images", "isAvailable", "specifications",
+];
+const ADMIN_FIELDS = [...VENDOR_FIELDS, "vendor", "isApproved", "isActive", "commissionRate"];
+const pick = (body, fields) => Object.fromEntries(fields.filter((f) => body[f] !== undefined).map((f) => [f, body[f]]));
+
+// Search terms are matched literally; a raw RegExp from the query string can
+// hang MongoDB (ReDoS) or 500 on input like "(".
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").slice(0, 100);
+const MAX_PAGE_SIZE = 100;
 const { rentalRange, findConflict, bookedRanges } = require("../utils/availability");
 const { restoreImages, decodeDataUri } = require("../utils/vehicleImages");
 
@@ -26,10 +41,10 @@ exports.getVehicles = async (req, res, next) => {
       radius = 50,
     } = req.query;
 
-    const query = { isActive: true };
+    const query = { isActive: true, isApproved: { $ne: false } };
 
     if (category) query.category = category;
-    if (city) query.city = new RegExp(city, "i");
+    if (city) query.city = new RegExp(escapeRegex(city), "i");
     if (fuelType) query.fuelType = fuelType;
     if (transmission) query.transmission = transmission;
     if (available === "true") query.isAvailable = true;
@@ -41,13 +56,8 @@ exports.getVehicles = async (req, res, next) => {
     }
 
     if (search) {
-      query.$or = [
-        { name: new RegExp(search, "i") },
-        { brand: new RegExp(search, "i") },
-        { model: new RegExp(search, "i") },
-        { locationName: new RegExp(search, "i") },
-        { city: new RegExp(search, "i") },
-      ];
+      const term = new RegExp(escapeRegex(search), "i");
+      query.$or = [{ name: term }, { brand: term }, { model: term }, { locationName: term }, { city: term }];
     }
 
     if (lat && lng) {
@@ -80,21 +90,24 @@ exports.getVehicles = async (req, res, next) => {
         sortObj = { createdAt: -1 };
     }
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const pageSize = Math.min(Math.max(Number(limit) || 12, 1), MAX_PAGE_SIZE);
+    const skip = (Math.max(Number(page) || 1, 1) - 1) * pageSize;
     const [vehicles, total] = await Promise.all([
       Vehicle.find(query)
         .sort(sortObj)
         .skip(skip)
-        .limit(Number(limit))
+        .limit(pageSize)
         .populate("addedBy", "name"),
       Vehicle.countDocuments(query),
     ]);
+
+    vehicles.forEach((v) => v.calculateDynamicPrice()); // same price as the booking page charges
 
     res.json({
       success: true,
       count: vehicles.length,
       total,
-      pages: Math.ceil(total / limit),
+      pages: Math.ceil(total / pageSize),
       currentPage: Number(page),
       vehicles,
     });
@@ -114,103 +127,77 @@ exports.getVehicle = async (req, res, next) => {
         .status(404)
         .json({ success: false, message: "Vehicle not found" });
     }
+    // Price is worked out for the response; viewing never writes to the DB.
     vehicle.calculateDynamicPrice();
-    await vehicle.save();
     res.json({ success: true, vehicle });
   } catch (err) {
     next(err);
   }
 };
 
-// SINGLE createVehicle function - FIXED
+// Admins add vehicles for the Wheelz fleet or for a vendor; vendors add their
+// own, and only once an admin has approved them as a vendor.
 exports.createVehicle = async (req, res, next) => {
   try {
-    const vehicleData = {
-      name: req.body.name,
-      brand: req.body.brand,
-      model: req.body.model,
-      year: req.body.year,
-      category: req.body.category,
-      subCategory: req.body.subCategory,
-      fuelType: req.body.fuelType,
-      transmission: req.body.transmission,
-      seatingCapacity: req.body.seatingCapacity,
-      basePrice: req.body.basePrice,
-      currentPrice: req.body.basePrice,
-      locationName: req.body.locationName,
-      city: req.body.city,
-      images: req.body.images || [],
-      vendor: req.body.vendor || req.user._id,
-      addedBy: req.user._id,
-      isAvailable:
-        req.body.isAvailable !== undefined ? req.body.isAvailable : true,
-      isActive: req.body.isActive !== undefined ? req.body.isActive : true, // CRITICAL FIX
-      isApproved: true,
-      specifications: req.body.specifications || {
-        mileage: "",
-        engine: "",
-        maxSpeed: "",
-        features: [],
-      },
-    };
+    const isAdmin = req.user.role === "admin";
+    if (!isAdmin) {
+      const me = await User.findById(req.user._id).select("isVendorApproved vehicleLimit").lean();
+      if (!me?.isVendorApproved)
+        return res.status(403).json({ success: false, message: "Your vendor account is waiting for approval. You can list vehicles once it is approved." });
+      const count = await Vehicle.countDocuments({ vendor: req.user._id, isActive: true });
+      if (me.vehicleLimit && count >= me.vehicleLimit)
+        return res.status(403).json({ success: false, message: `You can list up to ${me.vehicleLimit} vehicles. Contact us to raise the limit.` });
+    }
 
-    console.log(`🚗 Creating vehicle "${vehicleData.name}" in ${vehicleData.city} with ${vehicleData.images?.length || 0} image(s)`);
+    const data = pick(req.body, isAdmin ? ADMIN_FIELDS : VENDOR_FIELDS);
+    const vehicleData = {
+      ...data,
+      currentPrice: data.basePrice,
+      images: data.images || [],
+      // A vendor always lists under their own account.
+      vendor: isAdmin ? data.vendor || undefined : req.user._id,
+      addedBy: req.user._id,
+      isAvailable: data.isAvailable !== undefined ? data.isAvailable : true,
+      isActive: isAdmin && data.isActive !== undefined ? data.isActive : true,
+      // Approved vendors' vehicles go live; admins can still unpublish one.
+      isApproved: isAdmin && data.isApproved !== undefined ? data.isApproved : true,
+      specifications: data.specifications || { mileage: "", engine: "", maxSpeed: "", features: [] },
+    };
 
     const vehicle = await Vehicle.create(vehicleData);
     res.status(201).json({ success: true, vehicle });
   } catch (err) {
-    console.error("Create vehicle error:", err);
     next(err);
   }
 };
 
-// exports.updateVehicle = async (req, res, next) => {
-//   try {
-//     const vehicle = await Vehicle.findByIdAndUpdate(req.params.id, req.body, {
-//       new: true,
-//       runValidators: true,
-//     });
-//     if (!vehicle)
-//       return res
-//         .status(404)
-//         .json({ success: false, message: "Vehicle not found" });
-//     res.json({ success: true, vehicle });
-//   } catch (err) {
-//     next(err);
-//   }
-// };
+// Vendors can edit only their own vehicles, and only the listing fields.
 exports.updateVehicle = async (req, res, next) => {
   try {
-    // Update current price when base price changes
-    const updateData = { ...req.body };
+    const isAdmin = req.user.role === "admin";
+    const existing = await Vehicle.findById(req.params.id).select("vendor addedBy images");
+    if (!existing) return res.status(404).json({ success: false, message: "Vehicle not found" });
+    if (!isAdmin) {
+      const owner = String(existing.vendor || existing.addedBy || "");
+      if (owner !== String(req.user._id))
+        return res.status(403).json({ success: false, message: "You can only edit your own vehicles" });
+    }
+
+    const updateData = pick(req.body, isAdmin ? ADMIN_FIELDS : VENDOR_FIELDS);
     if (Array.isArray(updateData.images)) {
-      const existing = await Vehicle.findById(req.params.id).select("images");
-      updateData.images = restoreImages(req.params.id, existing?.images, updateData.images);
+      updateData.images = restoreImages(req.params.id, existing.images, updateData.images);
     }
-    if (req.body.basePrice) {
-      updateData.currentPrice = req.body.basePrice;
-    }
+    if (updateData.basePrice !== undefined) updateData.currentPrice = updateData.basePrice;
 
-    const vehicle = await Vehicle.findByIdAndUpdate(req.params.id, updateData, {
-      new: true,
-      runValidators: true,
-    });
-
-    if (!vehicle) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Vehicle not found" });
-    }
-
-    // Recalculate dynamic price
+    const vehicle = await Vehicle.findByIdAndUpdate(req.params.id, updateData, { new: true, runValidators: true });
     vehicle.calculateDynamicPrice();
     await vehicle.save();
-
     res.json({ success: true, vehicle });
   } catch (err) {
     next(err);
   }
 };
+
 // Streams one stored photo as binary. URLs carry a content version, so the
 // response can be cached for a year.
 exports.getVehicleImage = async (req, res, next) => {

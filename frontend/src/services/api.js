@@ -5,8 +5,6 @@ import toast from "react-hot-toast";
 const API_BASE =
   process.env.REACT_APP_API_URL || "https://wheelz-ldq2.onrender.com/api";
 
-console.log("API Base URL:", API_BASE);
-
 // The free-tier backend sleeps when idle and takes up to a minute to wake.
 // Ping it the moment the bundle loads so it is waking while the intro plays.
 fetch(`${API_BASE}/health`, { mode: "cors" }).catch(() => {});
@@ -26,59 +24,31 @@ api.interceptors.request.use(
   (error) => Promise.reject(error),
 );
 
-// Update the response interceptor
+// Errors: 4xx messages are shown by the page that made the call (a global
+// toast here doubled them). Only network/server failures get a toast here.
+// A 401 on a signed-in request means the session ended (expired, password
+// changed elsewhere): sign out once and send the user to log in.
+let signingOut = false;
 api.interceptors.response.use(
   (response) => response,
-  async (error) => {
-    const originalRequest = error.config;
+  (error) => {
+    const status = error.response?.status;
+    const url = error.config?.url || "";
+    const isAuthCall = /\/auth\/(login|register|google)/.test(url);
 
-    console.error("API Error:", error.config?.url, error.message);
-
-    // If 401 and not already retrying, try to refresh
-    if (error.response?.status === 401 && !originalRequest._retry) {
-      originalRequest._retry = true;
-
-      // Try to refresh token (if you have refresh token endpoint)
-      try {
-        const refreshToken = localStorage.getItem("wheelz_refresh_token");
-        if (refreshToken) {
-          const response = await api.post("/auth/refresh-token", {
-            refreshToken,
-          });
-          localStorage.setItem("wheelz_token", response.data.token);
-          originalRequest.headers.Authorization = `Bearer ${response.data.token}`;
-          return api(originalRequest);
-        }
-      } catch (refreshError) {
-        // Refresh failed, logout
-        localStorage.removeItem("wheelz_token");
-        localStorage.removeItem("wheelz_user");
-        window.location.href = "/login";
-        return Promise.reject(error);
-      }
-    }
-
-    // Don't redirect on 401 for specific endpoints
-    if (
-      error.response?.status === 401 &&
-      error.config?.url?.includes("/rideshare")
-    ) {
-      // Just return empty data instead of redirecting
-      return Promise.resolve({ data: { success: false, trips: [] } });
-    }
-
-    const message =
-      error.response?.data?.message || error.message || "Something went wrong";
-
-    if (error.response?.status === 401) {
+    if (status === 401 && !isAuthCall && error.config?.headers?.Authorization && !signingOut) {
+      signingOut = true;
       localStorage.removeItem("wheelz_token");
       localStorage.removeItem("wheelz_user");
-      // Add delay before redirect to avoid race conditions
+      toast.error("Your session has ended. Please sign in again.", { id: "session-ended" });
+      const next = encodeURIComponent(window.location.pathname + window.location.search);
       setTimeout(() => {
-        window.location.href = "/login";
-      }, 100);
-    } else if (error.response?.status !== 404) {
-      toast.error(message);
+        window.location.href = `/login?redirect=${next}`;
+      }, 600);
+    } else if (!error.response) {
+      toast.error("Can't reach Wheelz right now. Check your connection and try again.", { id: "network" });
+    } else if (status >= 500) {
+      toast.error(error.response.data?.message || "Something went wrong on our side. Please try again.", { id: `server-${url}` });
     }
     return Promise.reject(error);
   },
@@ -135,7 +105,6 @@ export const promoAPI = {
   generateReferral: () => api.post("/promo/referral/generate"),
   applyReferral: (data) => api.post("/promo/referral/apply", data),
   validatePromo: (data) => api.post("/promo/validate", data),
-  applyPromo: (data) => api.post("/promo/apply", data),
   getReferralStats: () => api.get("/promo/referral/stats"),
   getReferralHistory: () => api.get("/promo/referral/history"),
   getWalletBalance: () => api.get("/promo/wallet/balance"),
@@ -158,6 +127,7 @@ export const bookingAPI = {
   getAll: (params) => api.get("/bookings", { params }),
   getOne: (id) => api.get(`/bookings/${id}`),
   cancel: (id, data) => api.put(`/bookings/${id}/cancel`, data),
+  cancelQuote: (id) => api.get(`/bookings/${id}/cancel-quote`),
   processPayment: (id, data) => api.put(`/bookings/${id}/payment`, data),
   getMyStats: () => api.get("/bookings/my-stats"),
   getVendorBookings: () => api.get("/bookings/vendor/my-bookings"),

@@ -125,8 +125,8 @@ export default function VendorRegister() {
       return false;
     }
     if (accountExists) return true;
-    if (commonInfo.password.length < 6) {
-      toast.error("Password must be at least 6 characters");
+    if (commonInfo.password.length < 8) {
+      toast.error("Password must be at least 8 characters");
       return false;
     }
     if (commonInfo.password !== commonInfo.confirmPassword) {

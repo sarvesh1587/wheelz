@@ -5,6 +5,11 @@
 
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
+const { jwtSecret } = require("../config/env");
+
+// A token issued before the user's last password change is no longer valid.
+const issuedBeforePasswordChange = (user, decoded) =>
+  user.passwordChangedAt && decoded.iat && decoded.iat * 1000 < new Date(user.passwordChangedAt).getTime() - 1000;
 
 // ─── Protect routes — user must be logged in ────────────────────────────────
 exports.protect = async (req, res, next) => {
@@ -24,13 +29,10 @@ exports.protect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(
-      token,
-      process.env.JWT_SECRET || "wheelz_secret",
-    );
+    const decoded = jwt.verify(token, jwtSecret());
     const user = await User.findById(decoded.id).select("-password");
 
-    if (!user || !user.isActive) {
+    if (!user || !user.isActive || issuedBeforePasswordChange(user, decoded)) {
       return res
         .status(401)
         .json({ success: false, message: "User not found or deactivated." });
@@ -80,12 +82,12 @@ exports.optionalAuth = async (req, res, next) => {
   }
   if (token) {
     try {
-      const decoded = jwt.verify(
-        token,
-        process.env.JWT_SECRET || "wheelz_secret",
-      );
-      req.user = await User.findById(decoded.id).select("-password");
+      const decoded = jwt.verify(token, jwtSecret());
+      const user = await User.findById(decoded.id).select("-password");
+      if (user && user.isActive && !issuedBeforePasswordChange(user, decoded)) req.user = user;
     } catch (_) {}
   }
   next();
 };
+
+exports.issuedBeforePasswordChange = issuedBeforePasswordChange;

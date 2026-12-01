@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const { uploadLimiter } = require("../middleware/rateLimiter");
 const {
   submitKYC,
   getKYCStatus,
@@ -11,7 +12,7 @@ const { protect, authorize } = require("../middleware/auth");
 const kycUpload = require("../middleware/uploadKYC");
 
 // User routes
-router.post("/submit", protect, kycUpload, submitKYC);
+router.post("/submit", protect, uploadLimiter, kycUpload, submitKYC);
 router.get("/status", protect, getKYCStatus);
 
 // Admin routes

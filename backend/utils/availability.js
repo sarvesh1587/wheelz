@@ -1,4 +1,6 @@
 // Whether a vehicle is free for a time range, worked out from real bookings.
+const crypto = require("crypto");
+const mongoose = require("mongoose");
 const { Booking } = require("../models/Booking");
 
 // An unpaid booking holds its dates this long so two people can't book and
@@ -69,4 +71,60 @@ async function bookedRanges(vehicleId, days = 120) {
   return list.map((b) => ({ startDate: b.startDate, endDate: b.endDate }));
 }
 
-module.exports = { HOLD_MINUTES, rentalRange, findConflict, findConflicts, blocksPayment, bookedRanges };
+// ─── Per-vehicle lock ───────────────────────────────────────────────────────
+// "Check for a clash, then insert" is two steps, so two requests for the same
+// dates could both pass the check. Every step that claims a vehicle's dates
+// (creating a booking, marking one paid) runs inside this lock, one at a time
+// per vehicle. It is a small document keyed by the vehicle id: inserting it
+// claims the lock, a duplicate-key error means someone else holds it. It
+// expires on its own so a crashed request can't block a vehicle for long, and
+// it needs no replica set (unlike transactions), so local MongoDB works too.
+const LOCK_TTL_MS = 15 * 1000;
+const LockSchema = new mongoose.Schema(
+  { _id: String, token: String, expiresAt: { type: Date, index: { expires: 60 } } },
+  { versionKey: false },
+);
+const VehicleLock = mongoose.models.VehicleLock || mongoose.model("VehicleLock", LockSchema, "vehiclelocks");
+
+class VehicleBusyError extends Error {
+  constructor() {
+    super("This vehicle is being booked by someone else right now. Please try again.");
+    this.code = "VEHICLE_BUSY";
+    this.statusCode = 409;
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function withVehicleLock(vehicleId, fn, { waitMs = 8000 } = {}) {
+  const key = String(vehicleId?._id || vehicleId);
+  const token = crypto.randomUUID();
+  const giveUpAt = Date.now() + waitMs;
+  for (let attempt = 0; ; attempt++) {
+    const now = new Date();
+    try {
+      // Matches only a missing or expired lock; a held one makes the upsert
+      // try to insert a second document with the same _id and fail.
+      await VehicleLock.findOneAndUpdate(
+        { _id: key, expiresAt: { $lt: now } },
+        { $set: { token, expiresAt: new Date(now.getTime() + LOCK_TTL_MS) } },
+        { upsert: true },
+      );
+      break;
+    } catch (err) {
+      if (err.code !== 11000) throw err;
+      if (Date.now() > giveUpAt) throw new VehicleBusyError();
+      await sleep(25 + Math.random() * 50 * Math.min(attempt + 1, 6));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await VehicleLock.deleteOne({ _id: key, token }).catch(() => {});
+  }
+}
+
+// The same lock for anything else that must not run twice at once.
+const withLock = withVehicleLock;
+
+module.exports = { HOLD_MINUTES, withVehicleLock, withLock, VehicleBusyError, VehicleLock, rentalRange, findConflict, findConflicts, blocksPayment, bookedRanges };

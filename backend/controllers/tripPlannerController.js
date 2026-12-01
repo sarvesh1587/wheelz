@@ -1,20 +1,11 @@
 /**
  * Trip Planner AI Controller
  * Integrated into Wheelz backend (Node/Express/MongoDB)
- * Uses Gemini (same as aiController.js) with smart fallback
+ * Uses Gemini (services/gemini.js) with smart fallback
  */
 
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const gemini = require("../services/gemini");
 const Vehicle = require("../models/Vehicle");
-
-let genAI = null;
-try {
-  if (process.env.GEMINI_API_KEY) {
-    genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-  }
-} catch (err) {
-  console.log("Gemini not configured for trip planner, using fallback");
-}
 
 // ─── Fuel cost constants (INR per km, approximate) ──────────────────────────
 const FUEL_RATES = {
@@ -130,10 +121,9 @@ async function extractTripParams(description) {
     roundTrip: true,
   };
 
-  if (!genAI) return parseFallback(description, defaults);
+  if (!gemini.isEnabled()) return parseFallback(description, defaults);
 
   try {
-    const model = genAI.getGenerativeModel({ model: "gemini-pro" });
     const prompt = `Extract trip details from this description and return ONLY a valid JSON object:
 "${description}"
 
@@ -152,10 +142,8 @@ Return this exact JSON structure:
 
 IMPORTANT: If number of adults/people is mentioned (e.g., "7 adults", "8 people", "family of 6"), extract that number accurately. Indian cities only.`;
 
-    const result = await model.generateContent(prompt);
-    const text = result.response.text().trim();
-    const cleaned = text.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(cleaned);
+    const parsed = await gemini.generateJSON(prompt);
+    if (!parsed || typeof parsed !== "object") return parseFallback(description, defaults);
     return { ...defaults, ...parsed };
   } catch (err) {
     return parseFallback(description, defaults);
@@ -411,15 +399,15 @@ async function buildTripPlans(tripParams, vehicles) {
 
 // ─── Generate AI trip summary ────────────────────────────────────────────────
 async function generateTripSummary(tripParams) {
-  if (!genAI) {
+  if (!gemini.isEnabled()) {
     return `A ${tripParams.days}-day trip from ${tripParams.from} to ${tripParams.to} for ${tripParams.people} people. Estimated distance: ~${estimateDistance(tripParams.from, tripParams.to)}km one way. Have a great trip! 🚗`;
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: "gemini-pro" });
     const prompt = `Write a 2-sentence exciting trip summary for: ${tripParams.days}-day trip from ${tripParams.from} to ${tripParams.to} for ${tripParams.people} people. Mention 1 must-visit spot. Keep it under 60 words. No emojis in the middle of sentences.`;
-    const result = await model.generateContent(prompt);
-    return result.response.text().trim();
+    const text = await gemini.generateText(prompt);
+    if (!text) throw new Error("no summary");
+    return text;
   } catch {
     return `A wonderful ${tripParams.days}-day journey from ${tripParams.from} to ${tripParams.to} awaits! Perfect for ${tripParams.people} traveller${tripParams.people > 1 ? "s" : ""} looking for an unforgettable road trip experience.`;
   }

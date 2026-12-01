@@ -40,6 +40,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import html2pdf from "html2pdf.js";
+import { useSocketEvent } from "../hooks/useSocket";
 
 export default function VendorDashboard() {
   const colors = useThemeColors();
@@ -59,6 +60,9 @@ export default function VendorDashboard() {
   useEffect(() => {
     fetchVendorData();
   }, []);
+
+  // New, paid or cancelled bookings on this vendor's vehicles show up live.
+  useSocketEvent("booking:updated", () => fetchVendorData());
 
   const fetchVendorData = async () => {
     try {

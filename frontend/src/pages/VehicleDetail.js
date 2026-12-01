@@ -73,11 +73,13 @@ export default function VehicleDetail() {
       const userBookings = bookingsRes.data.bookings || [];
 
       // Check if user has a completed/paid booking for this vehicle
+      // Same rule as the server: a paid ride that is over.
       const hasPaidBooking = userBookings.some(
         (booking) =>
           booking.vehicle?._id === id &&
           booking.paymentStatus === "paid" &&
-          booking.status === "confirmed",
+          (booking.status === "completed" ||
+            (["confirmed", "active"].includes(booking.status) && new Date(booking.endDate) <= new Date())),
       );
 
       setCanReview(hasPaidBooking);

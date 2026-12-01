@@ -1,16 +1,37 @@
 const KYC = require("../models/KYC");
 const User = require("../models/User");
 
-// Uploads go to Cloudinary, which stores a full https URL. Older records may
-// hold a local "uploads/..." path served by this API. A PDF is shown as a JPG
-// of its first page, which Cloudinary renders from the same URL.
+const cloudinary = require("cloudinary").v2;
+const { encrypt, decrypt, mask } = require("../utils/piiCrypto");
+
+const LINK_MINUTES = 15;
+
+// Splits a stored Cloudinary URL into what the signing API needs.
+function parseCloudinaryUrl(url) {
+  const m = /res\.cloudinary\.com\/[^/]+\/(image|raw)\/(upload|authenticated|private)\/(?:s--[^/]+--\/)?(?:v\d+\/)?(.+?)(?:\.([a-z0-9]+))?$/i.exec(url || "");
+  return m ? { resourceType: m[1], type: m[2], publicId: m[3], format: (m[4] || "jpg").toLowerCase() } : null;
+}
+
+// A link an admin can open for the next 15 minutes. KYC files are stored as
+// private ("authenticated") Cloudinary assets, so the stored URL alone shows
+// nothing. A PDF is shown as a JPG of its first page. Old local "uploads/..."
+// paths are gone (Render wipes the disk on deploy) and are no longer served.
 function documentUrl(stored) {
-  if (!stored) return null;
-  if (/^https?:\/\//.test(stored)) {
-    return /res\.cloudinary\.com/.test(stored) ? stored.replace(/\.pdf$/i, ".jpg") : stored;
-  }
-  const base = process.env.RENDER_EXTERNAL_URL || "https://wheelz-ldq2.onrender.com";
-  return `${base}/${stored.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+  const parsed = parseCloudinaryUrl(stored);
+  if (!parsed) return null;
+  const format = parsed.format === "pdf" ? "jpg" : parsed.format;
+  return cloudinary.utils.private_download_url(parsed.publicId, format, {
+    resource_type: parsed.resourceType,
+    type: parsed.type,
+    expires_at: Math.floor(Date.now() / 1000) + LINK_MINUTES * 60,
+  });
+}
+
+// Aadhaar is stored encrypted; admins see only the last 4 digits.
+function maskedAadhaar(stored) {
+  if (!stored) return "";
+  const plain = decrypt(stored) || (/^\d{12}$/.test(stored) ? stored : null);
+  return plain ? mask(plain) : "On file";
 }
 
 // Submit KYC
@@ -55,7 +76,7 @@ exports.submitKYC = async (req, res) => {
       aadhaarFront: files.aadhaarFront[0].path,
       aadhaarBack: files.aadhaarBack[0].path,
       licenseNumber,
-      aadhaarNumber,
+      aadhaarNumber: encrypt(aadhaarNumber),
       status: "pending",
     };
 
@@ -120,6 +141,12 @@ exports.getAllKYC = async (req, res) => {
 
     const kycsWithUrls = kycs.map((kyc) => ({
       ...kyc.toObject(),
+      aadhaarNumber: maskedAadhaar(kyc.aadhaarNumber),
+      // Raw storage URLs stay on the server; only signed links go out.
+      drivingLicenseFront: undefined,
+      drivingLicenseBack: undefined,
+      aadhaarFront: undefined,
+      aadhaarBack: undefined,
       drivingLicenseFrontUrl: documentUrl(kyc.drivingLicenseFront),
       drivingLicenseBackUrl: documentUrl(kyc.drivingLicenseBack),
       aadhaarFrontUrl: documentUrl(kyc.aadhaarFront),

@@ -44,16 +44,18 @@ export default function Profile() {
       toast.error("New passwords do not match");
       return;
     }
-    if (passwordData.newPassword.length < 6) {
-      toast.error("Password must be at least 6 characters");
+    if (passwordData.newPassword.length < 8) {
+      toast.error("Password must be at least 8 characters");
       return;
     }
     setLoading(true);
     try {
-      await authAPI.changePassword({
+      const res = await authAPI.changePassword({
         currentPassword: passwordData.currentPassword,
         newPassword: passwordData.newPassword,
       });
+      // Changing the password signs out other sessions; keep this one going.
+      if (res.data?.token) localStorage.setItem("wheelz_token", res.data.token);
       toast.success("Password changed successfully!");
       setPasswordData({
         currentPassword: "",

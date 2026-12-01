@@ -1,43 +1,21 @@
 /**
- * AI Controller with Google Gemini (Free)
+ * AI Controller with Google Gemini (see services/gemini.js)
  */
 
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const gemini = require("../services/gemini");
 const Vehicle = require('../models/Vehicle');
-
-// Initialize Gemini (free tier)
-let genAI = null;
-try {
-  if (process.env.GEMINI_API_KEY) {
-    genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-  }
-} catch (err) {
-  console.log('Gemini not configured, using fallback mode');
-}
 
 exports.chat = async (req, res, next) => {
   try {
     const { message } = req.body;
-    let reply = "";
-    
-    // Try Gemini if available
-    if (genAI) {
-      try {
-        const model = genAI.getGenerativeModel({ model: "gemini-pro" });
-        const prompt = `You are Zara, a friendly AI assistant for Wheelz (car & bike rental platform in India). 
-        Keep responses concise, helpful, and under 100 words.
-        User question: ${message}`;
-        
-        const result = await model.generateContent(prompt);
-        reply = result.response.text();
-      } catch (err) {
-        console.log('Gemini error, using fallback');
-        reply = getFallbackResponse(message);
-      }
-    } else {
-      reply = getFallbackResponse(message);
-    }
-    
+    if (!message || typeof message !== "string")
+      return res.status(400).json({ success: false, message: "Message is required" });
+
+    const prompt = `You are Zara, a friendly AI assistant for Wheelz (car & bike rental platform in India).
+Keep responses concise, helpful, and under 100 words.
+User question: ${message.slice(0, 1000)}`;
+    const reply = (await gemini.generateText(prompt)) || getFallbackResponse(message);
+
     // Get vehicle suggestions
     let suggestions = [];
     const msg = message.toLowerCase();

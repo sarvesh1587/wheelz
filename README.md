@@ -126,3 +126,32 @@
 ```bash
 git clone https://github.com/sarvesh1587/wheelz.git
 cd wheelz
+
+## ⚡ Real-time updates (Socket.IO)
+
+The API server also runs Socket.IO on the same port, so nothing extra is needed on Render. The frontend connects to `REACT_APP_API_URL` without `/api` (override with `REACT_APP_SOCKET_URL`).
+
+| Event | Who gets it | What happens |
+| --- | --- | --- |
+| `booking:updated` | the customer and the vehicle's vendor | dashboards and booking pages reload; payment confirmations show a toast |
+| `vehicle:availability` | anyone on that vehicle's booking page | the booked-dates calendar refreshes |
+| `payment:failed` | the customer | toast with Razorpay's reason |
+| `payment:received`, `booking:flagged` | admins | payment alerts, and bookings paid after their dates were taken (refund needed) |
+| `ride:location`, `ride:message` | the driver and passenger of a ride-share seat | live tracking and chat, no polling |
+| `rideRequest:updated` | passenger and driver | request approved/rejected/paid |
+
+## 💳 Razorpay webhook
+
+Bookings are confirmed by a server-to-server webhook as well as by the browser, so a customer who closes the tab right after paying still gets a confirmed booking.
+
+1. Razorpay Dashboard → Settings → Webhooks → Add: URL `https://<your-api>/api/payments/webhook`, events `payment.captured`, `order.paid`, `payment.failed`, and a secret.
+2. Set the same secret as `RAZORPAY_WEBHOOK_SECRET` on the backend.
+
+## 🧪 Tests
+
+```bash
+cd backend && npm test     # Jest + Supertest + in-memory MongoDB (downloads MongoDB on first run)
+cd frontend && npm test    # React Testing Library
+```
+
+Set `MONGO_TEST_URI` to use an existing MongoDB instead of the in-memory one. GitHub Actions runs both on every pull request.

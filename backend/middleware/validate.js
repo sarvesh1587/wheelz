@@ -2,7 +2,6 @@
  * Validation Middleware — Zod schemas for all auth endpoints
  * File: backend/middleware/validate.js
  *
- * Install: npm install zod xss
  *
  * Usage:
  *   const { validateLogin, validateRegister } = require("./middleware/validate");

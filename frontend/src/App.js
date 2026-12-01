@@ -10,6 +10,7 @@ import { AnimatePresence } from "framer-motion";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import Navbar from "./components/common/Navbar";
+import LiveUpdates from "./components/common/LiveUpdates";
 import Footer from "./components/common/Footer";
 import LoadingSpinner from "./components/common/LoadingSpinner";
 import LoadingScreen, { RouteProgress } from "./components/common/LoadingScreen";
@@ -43,7 +44,6 @@ const BookingDetails = lazy(() => import("./pages/BookingDetails"));
 const TripPlanner = lazy(() => import("./pages/TripPlanner"));
 const FindTrip = lazy(() => import("./pages/FindTrip"));
 const OfferTrip = lazy(() => import("./pages/OfferTrip"));
-const TripDetail = lazy(() => import("./pages/TripDetail"));
 
 // Admin Pages
 const AdminDashboard = lazy(() => import("./pages/AdminDashboard"));
@@ -109,6 +109,7 @@ function AppRoutes() {
   return (
     <div className="grain min-h-screen bg-canvas text-ink transition-colors duration-500 flex flex-col">
       <SmoothScroll />
+      <LiveUpdates />
       <Navbar />
       <main className="flex-grow">
         <Suspense fallback={<PageFallback />}>
@@ -184,7 +185,6 @@ function AppRoutes() {
                 </PrivateRoute>
               }
             />
-            <Route path="/rideshare/:id" element={<TripDetail />} />
             {/* Customer Routes */}
             <Route
               path="/dashboard"

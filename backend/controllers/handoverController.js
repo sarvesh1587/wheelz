@@ -13,6 +13,7 @@ const crypto = require("crypto");
 const { Booking } = require("../models/Booking");
 const Vehicle = require("../models/Vehicle");
 const KYC = require("../models/KYC");
+const socket = require("../socket");
 const Dispute = require("../models/Dispute");
 const notify = require("../services/notify");
 const { uploadedPhotos } = require("../middleware/uploadHandover");
@@ -158,6 +159,7 @@ exports.recordPickup = async (req, res) => {
     ).populate("vehicle", "name");
     if (!updated) return fail(res, 409, "Pickup was already recorded");
     notify.rideStarted(updated);
+    socket.bookingChanged(updated, "picked_up");
     res.json({ success: true, message: "Ride started", booking: updated });
   } catch (err) {
     console.error("Record pickup error:", err);
@@ -199,6 +201,7 @@ exports.recordReturn = async (req, res) => {
       });
     }
     notify.rideReturned(updated, dispute);
+    socket.bookingChanged(updated, "returned");
     if (dispute) notify.disputeOpened(updated, dispute);
     res.json({ success: true, message: "Ride completed", booking: updated, dispute });
   } catch (err) {
@@ -344,3 +347,11 @@ exports.resolveDispute = async (req, res) => {
 
 exports.MIN_PHOTOS = MIN_PHOTOS;
 exports.DISPUTE_WINDOW_HOURS = DISPUTE_WINDOW_HOURS;
+
+// Runs before the photo upload middleware, so photos are only sent to
+// Cloudinary for someone who is allowed to act on this booking.
+exports.checkAccess = async (req, res, next) => {
+  const { error } = await access(req);
+  if (error) return fail(res, ...error);
+  next();
+};

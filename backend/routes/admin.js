@@ -1,4 +1,5 @@
 const express = require("express");
+const { withLock } = require("../utils/availability");
 const router = express.Router();
 const { protect, authorize } = require("../middleware/auth");
 const User = require("../models/User");
@@ -142,11 +143,11 @@ router.get(
   },
 );
 
-// Last four characters only; encrypted values ("iv:cipher") are never sent.
+// Last four characters only; the full number is never sent.
+const { decrypt, mask: maskPlain } = require("../utils/piiCrypto");
 const mask = (v) => {
   if (!v) return "";
-  if (String(v).includes(":")) return "On file";
-  return `•••• ${String(v).slice(-4)}`;
+  return maskPlain(decrypt(v)) || "On file";
 };
 
 // One user with everything an admin needs to review them: vehicles they own,
@@ -274,8 +275,11 @@ router.post("/payouts", protect, authorize("admin"), async (req, res) => {
     if (!vendor || vendor.role !== "vendor")
       return res.status(404).json({ success: false, message: "Vendor not found" });
 
+    // One payout per vendor at a time: a double click used to record two
+    // payouts for the same bookings.
+    const result = await withLock(`payout:${vendor._id}`, async () => {
     const ready = (await vendorBookings(vendor._id, vendor.commissionRate ?? DEFAULT_RATE)).filter((b) => b.earningStage === "ready");
-    if (!ready.length) return res.status(400).json({ success: false, message: "Nothing is ready to pay out for this vendor" });
+    if (!ready.length) return null;
 
     const amount = Math.round(ready.reduce((t, b) => t + (b.vendorEarning || 0), 0) * 100) / 100;
     const payout = await Payout.create({
@@ -303,6 +307,10 @@ router.post("/payouts", protect, authorize("admin"), async (req, res) => {
         },
       })),
     );
+    return { payout, ready, amount };
+    });
+    if (!result) return res.status(400).json({ success: false, message: "Nothing is ready to pay out for this vendor" });
+    const { payout, ready, amount } = result;
     notify.payoutSent(vendor, payout, ready);
     res.status(201).json({ success: true, message: `Payout of ₹${amount.toLocaleString("en-IN")} recorded for ${vendor.name}`, payout });
   } catch (error) {

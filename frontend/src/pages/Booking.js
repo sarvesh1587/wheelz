@@ -1,6 +1,6 @@
 // frontend/src/pages/Booking.jsx - WITH HOURLY RENTAL SUPPORT
 import React, { useState, useEffect } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import { useParams, useNavigate, Link, useSearchParams } from "react-router-dom";
 import { vehicleAPI, bookingAPI, promoAPI } from "../services/api";
 import { useAuth } from "../context/AuthContext";
 import LoadingSpinner from "../components/common/LoadingSpinner";
@@ -10,6 +10,7 @@ import toast from "react-hot-toast";
 import { ArrowLeft, ArrowUpRight, Check, MapPin, Ticket, X } from "lucide-react";
 import { Magnetic } from "../components/motion";
 import { PageHeader, Panel, Row, Segmented, Spinner, Notice } from "../components/ui";
+import { useSocketEvent, useVehicleWatch } from "../hooks/useSocket";
 
 const EXTRAS = [
   { key: "insurance", label: "Zero Dep Insurance", price: 200, description: "Full coverage" },
@@ -27,8 +28,14 @@ export default function Booking() {
   const { user } = useAuth();
   const [vehicle, setVehicle] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [startDate, setStartDate] = useState(null);
-  const [endDate, setEndDate] = useState(null);
+  // The chat assistant can open this page with ?start=…&end=… filled in.
+  const [searchParams] = useSearchParams();
+  const fromQuery = (key) => {
+    const d = searchParams.get(key) ? new Date(searchParams.get(key)) : null;
+    return d && !isNaN(d) ? d : null;
+  };
+  const [startDate, setStartDate] = useState(() => fromQuery("start"));
+  const [endDate, setEndDate] = useState(() => fromQuery("end"));
   const [availability, setAvailability] = useState(null);
   // Dates other bookings already hold, greyed out in the calendars.
   const [bookedRanges, setBookedRanges] = useState([]);
@@ -70,6 +77,12 @@ export default function Booking() {
   useEffect(() => {
     loadBookedRanges();
   }, [id]);
+
+  // Someone else booked or cancelled this vehicle: refresh the calendar live.
+  useVehicleWatch(id);
+  useSocketEvent("vehicle:availability", (e) => {
+    if (e.vehicle === id) loadBookedRanges();
+  });
 
   const checkAvailability = async () => {
     if (!startDate) return;
@@ -202,38 +215,30 @@ export default function Booking() {
       endDate: effectiveEndDate.toISOString(),
       pickupLocation: vehicle?.locationName || vehicle?.city,
       extras: extras,
+      // The server re-checks the code and applies the discount to the charge.
       promoCode: appliedPromo?.code || null,
-      promoDiscount: promoDiscount,
       rentalType,
       hours: rentalType === "hourly" ? selectedHours : undefined,
     };
 
-    const timeoutPromise = new Promise((_, reject) => {
-      setTimeout(() => reject(new Error("timeout")), 8000);
-    });
-
+    // Creating a booking only holds the dates; it is confirmed once paid. So
+    // go straight to the booking's page with checkout open, and don't guess
+    // success on a timeout (a sleeping server can take up to a minute).
     try {
-      await Promise.race([bookingAPI.create(bookingData), timeoutPromise]);
+      const res = await bookingAPI.create(bookingData);
       toast.dismiss(toastId);
-      toast.success("Booking confirmed!");
-      setTimeout(() => navigate("/dashboard"), 1500);
+      const booking = res.data.booking;
+      toast.success("Dates held for 30 minutes. Complete payment to confirm your booking.", { duration: 6000 });
+      navigate(`/bookings/${booking._id}?pay=1`);
     } catch (err) {
       console.error("Booking error:", err);
       toast.dismiss(toastId);
-
-      if (err.message === "timeout") {
-        toast.loading("Booking processing... Check dashboard in a moment.", {
-          duration: 4000,
-        });
-        setTimeout(() => navigate("/dashboard"), 2000);
-      } else {
-        toast.error(err.response?.data?.message || "Booking failed");
-        setCreatingBooking(false);
-        // Someone else got these dates: show them as booked.
-        if (err.response?.data?.code === "NOT_AVAILABLE") {
-          setAvailability({ isAvailable: false });
-          loadBookedRanges();
-        }
+      toast.error(err.response?.data?.message || "Booking failed");
+      setCreatingBooking(false);
+      // Someone else got these dates: show them as booked.
+      if (err.response?.data?.code === "NOT_AVAILABLE") {
+        setAvailability({ isAvailable: false });
+        loadBookedRanges();
       }
     }
   };

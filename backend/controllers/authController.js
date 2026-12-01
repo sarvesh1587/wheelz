@@ -70,18 +70,30 @@ exports.login = async (req, res) => {
       return res
         .status(400)
         .json({ success: false, message: "Email and password required" });
-    const user = await User.findOne({ email }).select("+password");
-    if (!user || !(await user.matchPassword(password))) {
-      return res
-        .status(401)
-        .json({ success: false, message: "Invalid email or password" });
+    const user = await User.findOne({ email: String(email).toLowerCase().trim() }).select("+password");
+    if (!user)
+      return res.status(401).json({ success: false, message: "Invalid email or password" });
+    // 5 wrong passwords lock the account for 15 minutes (User.recordFailedLogin).
+    if (user.isLocked()) {
+      const minutes = Math.ceil((new Date(user.lockedUntil) - Date.now()) / 60000);
+      return res.status(423).json({ success: false, message: `Too many wrong passwords. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}, or reset your password.` });
+    }
+    if (!(await user.matchPassword(password))) {
+      await user.recordFailedLogin();
+      const left = Math.max(0, 5 - user.failedLoginAttempts);
+      return res.status(401).json({
+        success: false,
+        message: user.isLocked()
+          ? "Too many wrong passwords. Your account is locked for 15 minutes."
+          : `Invalid email or password${left <= 2 ? ` (${left} attempt${left === 1 ? "" : "s"} left)` : ""}`,
+      });
     }
     if (!user.isActive)
       return res
         .status(403)
         .json({ success: false, message: "Account deactivated" });
-    user.lastLogin = new Date();
-    await user.save({ validateBeforeSave: false });
+    user.lastLoginIp = req.ip;
+    await user.resetLoginAttempts(); // also sets lastLogin
     sendTokenResponse(user, 200, res);
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -159,7 +171,8 @@ exports.changePassword = async (req, res) => {
   user.password = newPassword;
   user.passwordChangedAt = new Date();
   await user.save();
-  res.json({ success: true, message: "Password updated" });
+  // Older tokens (other devices, a stolen one) stop working; this device gets a new one.
+  res.json({ success: true, message: "Password updated", token: user.getSignedJwtToken() });
 };
 
 exports.forgotPassword = async (req, res) => {
@@ -200,12 +213,12 @@ exports.resetPassword = async (req, res) => {
   try {
     const { token } = req.params;
     const { password } = req.body;
-    if (!password || password.length < 6)
+    if (!password || password.length < 8)
       return res
         .status(400)
         .json({
           success: false,
-          message: "Password must be at least 6 characters",
+          message: "Password must be at least 8 characters",
         });
     const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
     const user = await User.findOne({
@@ -219,6 +232,9 @@ exports.resetPassword = async (req, res) => {
     user.password = password;
     user.passwordResetToken = undefined;
     user.passwordResetExpires = undefined;
+    user.passwordChangedAt = new Date(); // signs out every existing session
+    user.failedLoginAttempts = 0;
+    user.lockedUntil = null;
     await user.save();
     res.json({ success: true, message: "Password reset successful!" });
   } catch (err) {
