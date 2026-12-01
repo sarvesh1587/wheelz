@@ -220,7 +220,6 @@ const UserSchema = new mongoose.Schema(
 );
 
 UserSchema.index({ location: "2dsphere" });
-UserSchema.index({ email: 1 });
 UserSchema.index({ lockedUntil: 1 });
 
 // ─── Hash password on save ────────────────────────────────────────────────────

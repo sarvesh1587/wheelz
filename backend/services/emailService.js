@@ -14,14 +14,17 @@ const { OAuth2Client } = require("google-auth-library");
 const FROM_ADDRESS = process.env.EMAIL_FROM || process.env.EMAIL_USER;
 const FROM = FROM_ADDRESS ? `"Wheelz" <${FROM_ADDRESS}>` : undefined;
 
+// Tests never send mail, whatever .env holds.
+const isTest = process.env.NODE_ENV === "test";
+
 let gmail = null;
-if (process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN) {
+if (!isTest && process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET && process.env.GMAIL_REFRESH_TOKEN) {
   gmail = new OAuth2Client(process.env.GMAIL_CLIENT_ID, process.env.GMAIL_CLIENT_SECRET);
   gmail.setCredentials({ refresh_token: process.env.GMAIL_REFRESH_TOKEN });
 }
 
 let smtp = null;
-if (!gmail && process.env.EMAIL_USER && process.env.EMAIL_PASS) {
+if (!isTest && !gmail && process.env.EMAIL_USER && process.env.EMAIL_PASS) {
   const port = Number(process.env.EMAIL_PORT) || 587;
   smtp = nodemailer.createTransport({
     host: process.env.EMAIL_HOST || "smtp.gmail.com",
@@ -34,7 +37,7 @@ if (!gmail && process.env.EMAIL_USER && process.env.EMAIL_PASS) {
 
 if (gmail) console.log(`📧 Email: Gmail API as ${FROM_ADDRESS}`);
 else if (smtp) console.log(`📧 Email: SMTP as ${FROM_ADDRESS}`);
-else console.warn("⚠️ Email: not configured, emails will be skipped");
+else if (!isTest) console.warn("⚠️ Email: not configured, emails will be skipped");
 
 // Plain-text copy of an HTML email. Mail with a text part is less likely to
 // be flagged as spam, and it is what text-only clients show.
@@ -75,7 +78,7 @@ const sendEmail = async ({ to, subject, html, text, attachments }) => {
     return null;
   }
   if (!gmail && !smtp) {
-    console.warn(`⚠️ Email skipped (not configured): "${subject}"`);
+    if (!isTest) console.warn(`⚠️ Email skipped (not configured): "${subject}"`);
     return null;
   }
   const mail = {

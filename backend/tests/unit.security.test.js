@@ -40,8 +40,10 @@ describe("piiCrypto", () => {
 describe("checkEnv", () => {
   const { checkEnv } = require("../config/env");
   const saved = { ...process.env };
+  beforeEach(() => jest.spyOn(console, "warn").mockImplementation(() => {}));
   afterEach(() => {
     process.env = { ...saved };
+    jest.restoreAllMocks();
   });
 
   it("refuses to start in production without real secrets", () => {

@@ -4,10 +4,7 @@ const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "test_secret";
-process.env.RAZORPAY_KEY_ID = "rzp_test_key";
-process.env.RAZORPAY_KEY_SECRET = "rzp_test_secret";
-process.env.RAZORPAY_WEBHOOK_SECRET = "whsec_test";
-delete process.env.GEMINI_API_KEY;
+// Razorpay test keys and blanked email/AI/upload settings: see testEnv.js.
 
 let mongod = null;
 

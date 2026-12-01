@@ -57,7 +57,6 @@ const LocationSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
-LocationSchema.index({ requestId: 1 });
 LocationSchema.index({ tripId: 1 });
 
 module.exports = mongoose.model("Location", LocationSchema);
