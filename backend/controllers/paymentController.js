@@ -115,6 +115,37 @@ async function orderTarget(orderEntity, orderId) {
   return {};
 }
 
+// ─── Mobile app redirect checkout ───────────────────────────────────────────
+// Net banking and wallets open the bank's page as a popup, which a WebView
+// can't do, so the app uses Razorpay's redirect mode. Razorpay POSTs the
+// result here; we bounce it to a GET URL the app watches for and reads. Nothing
+// is trusted here: the app then calls /verify (or the ride-share verify),
+// which checks the signature, and the webhook confirms the payment anyway.
+const pick = (v) => (typeof v === "string" ? v.slice(0, 200) : "");
+exports.appCallback = (req, res) => {
+  const b = req.body || {};
+  const q = new URLSearchParams();
+  if (b.razorpay_payment_id && b.razorpay_signature) {
+    q.set("status", "success");
+    q.set("razorpay_payment_id", pick(b.razorpay_payment_id));
+    q.set("razorpay_order_id", pick(b.razorpay_order_id));
+    q.set("razorpay_signature", pick(b.razorpay_signature));
+  } else {
+    const err = (b.error && typeof b.error === "object" ? b.error : null) || {};
+    q.set("status", "failed");
+    q.set("message", pick(err.description || b["error[description]"]) || "Payment failed");
+  }
+  res.redirect(303, `/api/payments/app-return?${q}`);
+};
+
+exports.appReturn = (req, res) => {
+  res
+    .type("html")
+    .send(
+      '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><p style="font-family:sans-serif;text-align:center;margin-top:40vh">Returning to Wheelz…</p>',
+    );
+};
+
 exports.webhook = async (req, res) => {
   const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
   if (!secret) {
