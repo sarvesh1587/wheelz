@@ -9,6 +9,10 @@ const {
   forgotPassword,
   resetPassword,
   googleLogin,
+  googleAppStart,
+  googleAppCallback,
+  googleAppExchange,
+  deleteAccount,
 } = require("../controllers/authController");
 const { protect } = require("../middleware/auth");
 const {
@@ -40,8 +44,13 @@ router.post(
   resetPassword,
 );
 router.post("/google/google-login", googleLogin);
+// Mobile app: Google sign-in through the phone's browser (see authController).
+router.get("/google/app", authLimiter, googleAppStart);
+router.post("/google/app/callback", authLimiter, googleAppCallback);
+router.post("/google/app/exchange", authLimiter, googleAppExchange);
 router.get("/me", protect, getMe);
 router.put("/profile", protect, validateUpdateProfile, updateProfile);
 router.put("/change-password", protect, validateChangePassword, changePassword);
+router.delete("/me", protect, authLimiter, deleteAccount);
 
 module.exports = router;

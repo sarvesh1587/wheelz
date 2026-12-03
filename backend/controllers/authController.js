@@ -100,6 +100,24 @@ exports.login = async (req, res) => {
   }
 };
 
+// Finds or creates the account for a verified Google sign-in.
+async function googleUser({ email, name, picture }) {
+  let user = await User.findOne({ email });
+  if (!user) {
+    user = await User.create({
+      name: name || email.split("@")[0],
+      email,
+      password: crypto.randomBytes(24).toString("hex"),
+      role: "customer",
+      isEmailVerified: true,
+      emailVerifiedAt: new Date(),
+      avatar: picture || "",
+    });
+    notify.welcome(user);
+  }
+  return user;
+}
+
 exports.googleLogin = async (req, res) => {
   try {
     const { credential } = req.body;
@@ -111,24 +129,111 @@ exports.googleLogin = async (req, res) => {
       idToken: credential,
       audience: process.env.GOOGLE_CLIENT_ID,
     });
-    const { email, name, picture } = ticket.getPayload();
-    let user = await User.findOne({ email });
-    if (!user) {
-      user = await User.create({
-        name: name || email.split("@")[0],
-        email,
-        password: Math.random().toString(36).slice(-12),
-        role: "customer",
-        isEmailVerified: true,
-        emailVerifiedAt: new Date(),
-        avatar: picture || "",
-      });
-      notify.welcome(user);
-    }
+    const user = await googleUser(ticket.getPayload());
+    if (!user.isActive)
+      return res.status(403).json({ success: false, message: "Account deactivated" });
     user.lastLogin = new Date();
     await user.save({ validateBeforeSave: false });
     sendTokenResponse(user, 200, res);
   } catch (error) {
+    res.status(500).json({ success: false, message: "Google login failed" });
+  }
+};
+
+// ─── Google sign-in for the mobile app ──────────────────────────────────────
+// The app can't show Google's web button, so it opens this flow in the
+// phone's browser:
+//   1. GET  /auth/google/app?return=<app link>&challenge=<sha256(verifier)>
+//      → redirects to Google (same web client as the website).
+//   2. Google POSTs the ID token to /auth/google/app/callback. We verify it,
+//      make a one-time code (2 minutes) and send the browser back to the app.
+//   3. The app POSTs { code, verifier } to /auth/google/app/exchange and gets
+//      the usual { token, user }. Only the app that started the flow knows
+//      the verifier, so another app catching the link can't use the code.
+const APP_RETURN = /^(exp|exps|wheelz):\/\/[^\s<>"']+$/;
+const DEV_RETURN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s<>"']*$/;
+const appCodes = new Map(); // code -> { userId, challenge, exp }
+const sign = (data) => crypto.createHmac("sha256", process.env.JWT_SECRET || "dev").update(data).digest("base64url");
+const sha256 = (v) => crypto.createHash("sha256").update(String(v)).digest("hex");
+const serverBase = (req) => (process.env.API_PUBLIC_URL || `${req.protocol}://${req.get("host")}`).replace(/\/+$/, "");
+const okReturn = (r) => APP_RETURN.test(r) || (process.env.NODE_ENV !== "production" && DEV_RETURN.test(r));
+
+function backToApp(res, returnUrl, params) {
+  const url = `${returnUrl}${returnUrl.includes("?") ? "&" : "?"}${new URLSearchParams(params)}`;
+  const nonce = crypto.randomBytes(12).toString("base64");
+  const safe = url.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  res
+    .set("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'`)
+    .type("html")
+    .send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wheelz</title></head>
+<body style="margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;background:#0b0b0c;color:#f2efe8;font-family:system-ui,sans-serif;text-align:center;padding:24px">
+<div style="font-size:26px;font-weight:800">Wheelz<span style="color:#f59e0b">.</span></div>
+<p style="margin:0;opacity:.75">${params.error ? "Google sign-in didn't finish." : "Signed in. Taking you back to the app…"}</p>
+<a href="${safe}" style="background:#f59e0b;color:#0b0b0c;text-decoration:none;font-weight:600;padding:14px 26px;border-radius:999px">Open Wheelz app</a>
+<script nonce="${nonce}">location.replace(${JSON.stringify(url)});</script></body></html>`);
+}
+
+exports.googleAppStart = (req, res) => {
+  const ret = String(req.query.return || "");
+  const challenge = String(req.query.challenge || "");
+  if (!process.env.GOOGLE_CLIENT_ID) return res.status(503).send("Google sign-in is not set up on the server.");
+  if (!okReturn(ret) || !/^[a-f0-9]{64}$/.test(challenge)) return res.status(400).send("Invalid sign-in link. Go back to the app and try again.");
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const payload = Buffer.from(JSON.stringify({ r: ret, c: challenge, n: nonce, t: Date.now() })).toString("base64url");
+  const q = new URLSearchParams({
+    client_id: process.env.GOOGLE_CLIENT_ID,
+    redirect_uri: `${serverBase(req)}/api/auth/google/app/callback`,
+    response_type: "id_token",
+    response_mode: "form_post",
+    scope: "openid email profile",
+    nonce,
+    state: `${payload}.${sign(payload)}`,
+    prompt: "select_account",
+  });
+  res.redirect(302, `https://accounts.google.com/o/oauth2/v2/auth?${q}`);
+};
+
+exports.googleAppCallback = async (req, res) => {
+  const [payload, mac] = String(req.body?.state || "").split(".");
+  let state;
+  try {
+    if (!payload || !mac || sign(payload) !== mac) throw new Error("bad state");
+    state = JSON.parse(Buffer.from(payload, "base64url").toString());
+    if (Date.now() - state.t > 10 * 60 * 1000 || !okReturn(state.r)) throw new Error("expired");
+  } catch {
+    return res.status(400).send("This sign-in link has expired. Go back to the app and try again.");
+  }
+  try {
+    if (req.body.error || !req.body.id_token) return backToApp(res, state.r, { error: req.body.error === "access_denied" ? "cancelled" : "google" });
+    const ticket = await googleClient.verifyIdToken({ idToken: req.body.id_token, audience: process.env.GOOGLE_CLIENT_ID });
+    const info = ticket.getPayload();
+    if (info.nonce !== state.n || !info.email || info.email_verified === false) return backToApp(res, state.r, { error: "google" });
+    const user = await googleUser(info);
+    if (!user.isActive) return backToApp(res, state.r, { error: "deactivated" });
+    const now = Date.now();
+    for (const [k, v] of appCodes) if (v.exp < now) appCodes.delete(k);
+    const code = crypto.randomBytes(24).toString("base64url");
+    appCodes.set(code, { userId: String(user._id), challenge: state.c, exp: now + 2 * 60 * 1000 });
+    return backToApp(res, state.r, { code });
+  } catch (err) {
+    console.log("Google app sign-in failed:", err.message);
+    return backToApp(res, state.r, { error: "google" });
+  }
+};
+
+exports.googleAppExchange = async (req, res) => {
+  try {
+    const { code, verifier } = req.body || {};
+    const entry = appCodes.get(String(code || ""));
+    appCodes.delete(String(code || "")); // one use only
+    if (!entry || entry.exp < Date.now() || sha256(verifier || "") !== entry.challenge)
+      return res.status(400).json({ success: false, message: "Google sign-in expired. Please try again." });
+    const user = await User.findById(entry.userId);
+    if (!user || !user.isActive) return res.status(403).json({ success: false, message: "Account deactivated" });
+    user.lastLogin = new Date();
+    await user.save({ validateBeforeSave: false });
+    sendTokenResponse(user, 200, res);
+  } catch (err) {
     res.status(500).json({ success: false, message: "Google login failed" });
   }
 };
@@ -239,5 +344,90 @@ exports.resetPassword = async (req, res) => {
     res.json({ success: true, message: "Password reset successful!" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// DELETE /auth/me — the user deletes their own account (Google Play requires
+// this in the app). Personal data and KYC documents are removed; bookings and
+// payments stay, linked to an anonymous account, for tax and dispute records.
+exports.deleteAccount = async (req, res) => {
+  try {
+    const { Booking } = require("../models/Booking");
+    const KYC = require("../models/KYC");
+    const { TripShare, TripRequest } = require("../models/TripShare");
+    const Notification = require("../models/Notification");
+
+    const user = await User.findById(req.user._id).select("+password");
+    if (!user) return res.status(404).json({ success: false, message: "Account not found" });
+
+    // Password check; accounts made with Google don't know theirs, so they confirm by typing DELETE.
+    const { password, confirm } = req.body || {};
+    const ok = password ? await user.matchPassword(String(password)) : Boolean(user.googleId) && confirm === "DELETE";
+    if (!ok) return res.status(401).json({ success: false, message: password ? "Password is incorrect" : "Enter your password to confirm" });
+
+    if (user.role !== "customer")
+      return res.status(403).json({ success: false, message: "Vendor and admin accounts are closed by our team. Please contact support." });
+
+    const openBooking = await Booking.exists({
+      user: user._id,
+      $or: [{ status: { $in: ["confirmed", "active"] } }, { status: "pending", paymentStatus: "paid" }],
+    });
+    if (openBooking)
+      return res.status(409).json({ success: false, message: "You have an upcoming or active booking. Finish or cancel it first." });
+
+    const [drivingTrip, paidSeat] = await Promise.all([
+      TripShare.exists({ driver: user._id, status: { $in: ["active", "full"] } }),
+      TripRequest.exists({ passenger: user._id, status: "approved", paymentStatus: { $in: ["paid", "held"] } }),
+    ]);
+    if (drivingTrip || paidSeat)
+      return res.status(409).json({ success: false, message: "You have an upcoming shared ride. Complete or cancel it first." });
+
+    // KYC photos are private Cloudinary files; remove them too (best effort).
+    const kyc = await KYC.findOne({ user: user._id }).lean();
+    if (kyc) {
+      const cloudinary = require("cloudinary").v2;
+      const files = ["drivingLicenseFront", "drivingLicenseBack", "aadhaarFront", "aadhaarBack"].map((f) => kyc[f]).filter(Boolean);
+      await Promise.all(
+        files.map((url) => {
+          const m = /\/(wheelz-kyc\/[^/.]+)(?:\.\w+)?$/.exec(String(url));
+          return m ? cloudinary.uploader.destroy(m[1], { type: "authenticated", invalidate: true }).catch(() => null) : null;
+        }),
+      );
+      await KYC.deleteOne({ _id: kyc._id });
+    }
+
+    // Unpaid requests and pending bookings no longer make sense.
+    await Promise.all([
+      TripRequest.updateMany({ passenger: user._id, status: { $in: ["pending", "approved"] } }, { status: "cancelled", cancellationReason: "Account deleted" }),
+      Booking.updateMany({ user: user._id, status: "pending", paymentStatus: { $ne: "paid" } }, { status: "cancelled", cancellationReason: "Account deleted", cancelledAt: new Date() }),
+      Notification.deleteMany({ userId: user._id }),
+    ]);
+
+    const anon = `deleted-${user._id}@deleted.wheelz.invalid`;
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          name: "Deleted user",
+          email: anon,
+          password: await require("bcryptjs").hash(crypto.randomBytes(32).toString("hex"), 12),
+          phone: "",
+          avatar: "",
+          address: {},
+          wishlist: [],
+          googleId: null,
+          isActive: false,
+          kycStatus: "not_submitted",
+          isKycVerified: false,
+          passwordChangedAt: new Date(), // signs out every device
+          deletedAt: new Date(),
+        },
+      },
+      { strict: false },
+    );
+    res.json({ success: true, message: "Your account has been deleted" });
+  } catch (err) {
+    console.error("Delete account error:", err);
+    res.status(500).json({ success: false, message: "Could not delete the account" });
   }
 };
