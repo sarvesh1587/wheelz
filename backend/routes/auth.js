@@ -19,6 +19,7 @@ const {
   loginLimiter,
   authLimiter,
   resetLimiter,
+  googleAppLimiter,
 } = require("../middleware/rateLimiter");
 const {
   validateRegister,
@@ -45,9 +46,9 @@ router.post(
 );
 router.post("/google/google-login", googleLogin);
 // Mobile app: Google sign-in through the phone's browser (see authController).
-router.get("/google/app", authLimiter, googleAppStart);
-router.post("/google/app/callback", authLimiter, googleAppCallback);
-router.post("/google/app/exchange", authLimiter, googleAppExchange);
+router.get("/google/app", googleAppLimiter, googleAppStart);
+router.post("/google/app/callback", googleAppLimiter, googleAppCallback);
+router.post("/google/app/exchange", googleAppLimiter, googleAppExchange);
 router.get("/me", protect, getMe);
 router.put("/profile", protect, validateUpdateProfile, updateProfile);
 router.put("/change-password", protect, validateChangePassword, changePassword);

@@ -172,7 +172,7 @@ function androidIntent(url) {
   return m ? `intent://${m[2]}#Intent;scheme=${m[1]};end` : url;
 }
 
-function backToApp(req, res, returnUrl, params) {
+function backToApp(req, res, returnUrl, params, reason = "") {
   const url = `${returnUrl}${returnUrl.includes("?") ? "&" : "?"}${new URLSearchParams(params)}`;
   const android = /Android/i.test(req.get("user-agent") || "");
   const link = android ? androidIntent(url) : url;
@@ -192,6 +192,7 @@ function backToApp(req, res, returnUrl, params) {
 ${ok ? '<div style="width:56px;height:56px;border-radius:50%;background:#f59e0b;color:#0b0b0c;font-size:30px;line-height:56px;font-weight:800">✓</div>' : ""}
 <p style="margin:0;max-width:320px;line-height:1.6;font-size:17px">${message}</p>
 <a href="${safe}" style="color:#f2efe8;opacity:.6;font-size:14px;text-decoration:underline">Open Wheelz app</a>
+${reason ? `<p style="margin:0;max-width:320px;opacity:.45;font-size:12px;font-family:monospace">Details: ${reason.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</p>` : ""}
 <script nonce="${nonce}">location.replace(${JSON.stringify(url)});</script></body></html>`);
 }
 
@@ -225,13 +226,26 @@ exports.googleAppCallback = async (req, res) => {
   } catch {
     return res.status(400).send("This sign-in link has expired. Go back to the app and try again.");
   }
+  // Each failure carries a short reason that the page shows in small print,
+  // so a screenshot tells us what went wrong.
+  const fail = (error, reason) => {
+    console.log("Google app sign-in failed:", reason);
+    return backToApp(req, res, state.r, { error }, reason);
+  };
   try {
-    if (req.body.error || !req.body.id_token) return backToApp(req, res, state.r, { error: req.body.error === "access_denied" ? "cancelled" : "google" });
-    const ticket = await googleClient.verifyIdToken({ idToken: req.body.id_token, audience: process.env.GOOGLE_CLIENT_ID });
-    const info = ticket.getPayload();
-    if (info.nonce !== state.n || !info.email || info.email_verified === false) return backToApp(req, res, state.r, { error: "google" });
+    if (req.body.error) return fail(req.body.error === "access_denied" ? "cancelled" : "google", `google said ${String(req.body.error).slice(0, 60)}`);
+    if (!req.body.id_token) return fail("google", "no id_token in Google's answer");
+    let info;
+    try {
+      const ticket = await googleClient.verifyIdToken({ idToken: req.body.id_token, audience: process.env.GOOGLE_CLIENT_ID });
+      info = ticket.getPayload();
+    } catch (err) {
+      return fail("google", `token check: ${String(err.message).slice(0, 120)}`);
+    }
+    if (info.nonce !== state.n) return fail("google", "nonce mismatch");
+    if (!info.email || info.email_verified === false) return fail("google", "email not verified");
     const user = await googleUser(info);
-    if (!user.isActive) return backToApp(req, res, state.r, { error: "deactivated" });
+    if (!user.isActive) return fail("deactivated", "account deactivated");
     const now = Date.now();
     for (const [k, v] of appCodes) if (v.exp < now) dropCode(k);
     const code = crypto.randomBytes(24).toString("base64url");
@@ -240,8 +254,7 @@ exports.googleAppCallback = async (req, res) => {
     appCodeByChallenge.set(state.c, code);
     return backToApp(req, res, state.r, { code });
   } catch (err) {
-    console.log("Google app sign-in failed:", err.message);
-    return backToApp(req, res, state.r, { error: "google" });
+    return fail("google", `server: ${String(err.message).slice(0, 120)}`);
   }
 };
 

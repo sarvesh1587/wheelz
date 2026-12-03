@@ -52,6 +52,17 @@ const authLimiter = rateLimit({
   keyGenerator: (req) => req.ip,
 });
 
+// ─── Google sign-in from the app — its own budget, so a few tries ─────────────
+// (each one is 3 requests) don't use up the register/forgot-password limit.
+const googleAppLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: limitMessage(15, 60),
+  keyGenerator: (req) => req.ip,
+});
+
 // ─── Login limiter — strict, per IP ──────────────────────────────────────────
 // 10 attempts per 15 min per IP
 const loginLimiter = rateLimit({
@@ -114,6 +125,7 @@ module.exports = {
   apiLimiter,
   aiLimiter,
   authLimiter,
+  googleAppLimiter,
   loginLimiter,
   resetLimiter,
   paymentLimiter,
