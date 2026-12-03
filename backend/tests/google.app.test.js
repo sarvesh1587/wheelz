@@ -84,14 +84,14 @@ describe("Google sign-in for the app", () => {
     expect(res.text).toContain("error=cancelled");
   });
 
-  it("gives Android phones an intent link that opens the app", async () => {
+  it("gives Android phones an intent link that never falls back to the Play Store", async () => {
     const { state } = await start();
     const res = await request(app)
       .post("/api/auth/google/app/callback")
       .set("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/131 Mobile Safari/537.36")
       .type("form")
       .send({ id_token: "good-token", state });
-    expect(res.text).toMatch(/href="intent:\/\/192\.168\.1\.5:8081\/--\/google-auth\?code=[\w-]+#Intent;scheme=exp;package=host\.exp\.exponent;end"/);
+    expect(res.text).toMatch(/href="intent:\/\/192\.168\.1\.5:8081\/--\/google-auth\?code=[\w-]+#Intent;scheme=exp;end"/);
   });
 
   it("lets the app claim the sign-in with its verifier when the browser never came back", async () => {

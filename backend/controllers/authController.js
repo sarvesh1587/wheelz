@@ -164,20 +164,24 @@ const dropCode = (code) => {
 };
 const okReturn = (r) => APP_RETURN.test(r) || (process.env.NODE_ENV !== "production" && DEV_RETURN.test(r));
 
-// Chrome on Android only hands a link to an app reliably when it is written
-// as intent://…#Intent;scheme=…;package=…;end, so the button uses that form there.
-const APP_PACKAGES = { exp: "host.exp.exponent", exps: "host.exp.exponent", wheelz: "com.wheelz.app" };
+// Chrome on Android hands a link to an app only as intent://…#Intent;scheme=…;end.
+// No package= on purpose: with one, a phone where the app can't take the link
+// gets sent to the Play Store ("Item not found") instead of staying here.
 function androidIntent(url) {
-  const m = /^([a-z]+):\/\/(.*)$/.exec(url);
-  if (!m || !APP_PACKAGES[m[1]]) return url;
-  return `intent://${m[2]}#Intent;scheme=${m[1]};package=${APP_PACKAGES[m[1]]};end`;
+  const m = /^(exp|exps|wheelz):\/\/(.*)$/.exec(url);
+  return m ? `intent://${m[2]}#Intent;scheme=${m[1]};end` : url;
 }
 
 function backToApp(req, res, returnUrl, params) {
   const url = `${returnUrl}${returnUrl.includes("?") ? "&" : "?"}${new URLSearchParams(params)}`;
-  const link = /Android/i.test(req.get("user-agent") || "") ? androidIntent(url) : url;
+  const android = /Android/i.test(req.get("user-agent") || "");
+  const link = android ? androidIntent(url) : url;
   const nonce = crypto.randomBytes(12).toString("base64");
   const safe = link.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const ok = !params.error;
+  const message = ok
+    ? "You're signed in. Close this page (tap ✕ at the top) and the Wheelz app will open logged in."
+    : "Google sign-in didn't finish. Close this page and try again in the app.";
   res
     .set("Content-Security-Policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'`)
     .set("Cache-Control", "no-store")
@@ -185,9 +189,10 @@ function backToApp(req, res, returnUrl, params) {
     .send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wheelz</title></head>
 <body style="margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;background:#0b0b0c;color:#f2efe8;font-family:system-ui,sans-serif;text-align:center;padding:24px">
 <div style="font-size:26px;font-weight:800">Wheelz<span style="color:#f59e0b">.</span></div>
-<p style="margin:0;opacity:.75;max-width:320px;line-height:1.5">${params.error ? "Google sign-in didn't finish." : "You're signed in. Tap the button, or just close this page and go back to the Wheelz app."}</p>
-<a href="${safe}" style="background:#f59e0b;color:#0b0b0c;text-decoration:none;font-weight:600;padding:14px 26px;border-radius:999px">Open Wheelz app</a>
-<script nonce="${nonce}">location.replace(${JSON.stringify(link)});</script></body></html>`);
+${ok ? '<div style="width:56px;height:56px;border-radius:50%;background:#f59e0b;color:#0b0b0c;font-size:30px;line-height:56px;font-weight:800">✓</div>' : ""}
+<p style="margin:0;max-width:320px;line-height:1.6;font-size:17px">${message}</p>
+<a href="${safe}" style="color:#f2efe8;opacity:.6;font-size:14px;text-decoration:underline">Open Wheelz app</a>
+<script nonce="${nonce}">location.replace(${JSON.stringify(url)});</script></body></html>`);
 }
 
 exports.googleAppStart = (req, res) => {
