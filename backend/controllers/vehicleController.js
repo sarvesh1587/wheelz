@@ -89,6 +89,8 @@ exports.getVehicles = async (req, res, next) => {
       default:
         sortObj = { createdAt: -1 };
     }
+    // Tie-break on _id so pages never overlap or skip vehicles with equal values.
+    sortObj._id = -1;
 
     const pageSize = Math.min(Math.max(Number(limit) || 12, 1), MAX_PAGE_SIZE);
     const skip = (Math.max(Number(page) || 1, 1) - 1) * pageSize;
