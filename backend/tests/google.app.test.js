@@ -29,8 +29,8 @@ const verifier = "v".repeat(43);
 const challenge = crypto.createHash("sha256").update(verifier).digest("hex");
 const RETURN = "exp://192.168.1.5:8081/--/google-auth";
 
-async function start(ret = RETURN) {
-  const res = await request(app).get("/api/auth/google/app").query({ return: ret, challenge });
+async function start(ret = RETURN, ch = challenge) {
+  const res = await request(app).get("/api/auth/google/app").query({ return: ret, challenge: ch });
   if (res.status !== 302) return res;
   const q = new URL(res.headers.location).searchParams;
   mockNonce = q.get("nonce");
@@ -82,5 +82,28 @@ describe("Google sign-in for the app", () => {
     const { state } = await start();
     const res = await request(app).post("/api/auth/google/app/callback").type("form").send({ error: "access_denied", state });
     expect(res.text).toContain("error=cancelled");
+  });
+
+  it("gives Android phones an intent link that opens the app", async () => {
+    const { state } = await start();
+    const res = await request(app)
+      .post("/api/auth/google/app/callback")
+      .set("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/131 Mobile Safari/537.36")
+      .type("form")
+      .send({ id_token: "good-token", state });
+    expect(res.text).toMatch(/href="intent:\/\/192\.168\.1\.5:8081\/--\/google-auth\?code=[\w-]+#Intent;scheme=exp;package=host\.exp\.exponent;end"/);
+  });
+
+  it("lets the app claim the sign-in with its verifier when the browser never came back", async () => {
+    const own = "w".repeat(43);
+    const early = await request(app).post("/api/auth/google/app/exchange").send({ verifier: own });
+    expect(early.status).toBe(404);
+    const { state } = await start(RETURN, crypto.createHash("sha256").update(own).digest("hex"));
+    await request(app).post("/api/auth/google/app/callback").type("form").send({ id_token: "good-token", state });
+    const ok = await request(app).post("/api/auth/google/app/exchange").send({ verifier: own });
+    expect(ok.status).toBe(200);
+    expect(ok.body.token).toBeTruthy();
+    const again = await request(app).post("/api/auth/google/app/exchange").send({ verifier: own });
+    expect(again.status).toBe(404);
   });
 });
